@@ -75,6 +75,7 @@ enum BookingExceptionType {
   custom_hours
   fully_booked
   booking_disabled
+  whatsapp_only
 }
 
 enum DepositStatus {

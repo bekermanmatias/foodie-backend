@@ -38,7 +38,7 @@ test("calendar, availability and creation agree on weekly and special-service st
       { id: "first", startTime: "12:00", endTime: "14:00", intervalMin: 120, durationMinutes: 120, turnoverMinutes: 0, label: "Primer turno" },
       { id: "second", startTime: "14:30", endTime: "16:00", intervalMin: 90, durationMinutes: 90, turnoverMinutes: 0, label: "Segundo turno" }
     ] : [] },
-    bookingException: { findFirst: async () => null },
+    bookingException: { findFirst: async () => null, findMany: async () => [] },
     bookingWindow: { findMany: async () => [
       { isEnabled: true, service: "lunch", startTime: "12:00", endTime: "14:30", intervalMin: 10 },
       { isEnabled: true, service: "dinner", startTime: "20:00", endTime: "21:30", intervalMin: 10 }
@@ -107,4 +107,29 @@ test("custom dinner windows accept their last advertised arrival time", async ()
   const date = new Date("2026-10-18T00:00:00.000Z");
   await reservations.validateBookingException("restaurant", "branch", date, "21:30");
   await assert.rejects(reservations.validateBookingException("restaurant", "branch", date, "21:45"), { status: 409 });
+});
+
+test("WhatsApp-only date is shown for contact but cannot create a public reservation", async () => {
+  const month = new Date(Date.UTC(new Date().getUTCFullYear(), new Date().getUTCMonth() + 2, 1)).toISOString().slice(0, 7);
+  const date = `${month}-15`;
+  const branch = { id: "branch", publicSlug: "branch", name: "Branch", isEnabled: true, publicBookingEnabled: true, onlineBookingDurationMinutes: 120 };
+  const restaurant = { id: "restaurant", slug: "restaurant", name: "Restaurant", isActive: true, onlineBooking: { isEnabled: true, minPartySize: 1, maxPartySize: 10, maxAdvanceDays: 180, minAdvanceMinutes: 0 } };
+  let created = false;
+  const prisma = {
+    restaurant: { findUnique: async () => restaurant }, branch: { findFirst: async () => branch },
+    bookingException: { findMany: async () => [{ serviceDate: new Date(`${date}T00:00:00Z`) }], findFirst: async ({ where }) => where.serviceDate.toISOString().slice(0, 10) === date ? { type: "whatsapp_only" } : null },
+    specialService: { findMany: async () => [] },
+    bookingWindow: { findMany: async () => [{ isEnabled: true, service: "dinner", startTime: "20:00", endTime: "21:00", intervalMin: 15 }] },
+    bookingCutoffRule: { findFirst: async () => null }
+  };
+  const service = new OnlineBookingsService(prisma, { findAvailableRoomForRestaurant: async () => ({ roomId: "room" }), createReservationForRestaurant: async () => { created = true; } }, {});
+  const calendar = await service.calendar("restaurant", { branch: "branch", month, partySize: 2 }, "calendar-whatsapp");
+  assert.deepEqual(calendar.whatsappOnlyDates, [date]);
+  assert.ok(!calendar.availableDates.includes(date));
+  assert.deepEqual((await service.availability("restaurant", { branch: "branch", date, partySize: 2, preferredFeatures: [] }, "availability-whatsapp")).slots, []);
+  await assert.rejects(service.createPublicReservation("restaurant", { branch: "branch", date, partySize: 2, time: "20:00", fullName: "Test Guest", phone: "1234567", preferredFeatures: [] }, "create-whatsapp"), { status: 409 });
+  assert.equal(created, false);
+
+  const reservations = new ReservationsService({ bookingException: { findUnique: async () => ({ type: "whatsapp_only" }) } }, {}, {});
+  await reservations.validateBookingException("restaurant", "branch", new Date(`${date}T00:00:00Z`), "20:00");
 });

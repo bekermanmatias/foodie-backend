@@ -56,6 +56,7 @@ export class ReservationsService {
   private async validateBookingException(restaurantId: string, branchId: string, serviceDate: Date, serviceTime: string) {
     const exception = await this.prisma.bookingException.findUnique({ where: { branchId_serviceDate: { branchId, serviceDate } } });
     if (!exception) return;
+    if (exception.type === "whatsapp_only") return;
     if (exception.type !== "custom_hours") throw new ConflictException("El restaurante no toma reservas en esta fecha.");
     const service = this.deriveTurnFromServiceTime(serviceTime) === "mediodia" ? "lunch" : "dinner";
     const windows = Array.isArray(exception.windows) ? exception.windows as Array<{ service?: string; startTime?: string; endTime?: string }> : [];

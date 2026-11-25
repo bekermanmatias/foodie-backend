@@ -12,7 +12,7 @@ function fixture({ special = true, dinner = true, name = "Estilo Campo", slug = 
       { id: "first", startTime: "12:00", endTime: "14:00", intervalMin: 120, durationMinutes: 120, turnoverMinutes: 0 },
       { id: "second", startTime: "14:30", endTime: "16:00", intervalMin: 90, durationMinutes: 90, turnoverMinutes: 0 }
     ] : [] },
-    bookingException: { findFirst: async () => null },
+    bookingException: { findFirst: async () => null, findMany: async () => [] },
     bookingWindow: { findMany: async () => [
       { isEnabled: true, service: "lunch", startTime: "12:00", endTime: "14:30", intervalMin: 15 },
       { isEnabled: dinner, service: "dinner", startTime: "20:00", endTime: "21:30", intervalMin: 15 }
