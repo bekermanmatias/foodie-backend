@@ -486,6 +486,9 @@ model OnlineBookingSettings {
   whatsappPhone     String?
   accentColor       String   @default("#FF5A00")
   publicTheme       String   @default("classic")
+  publicLogoPath    String?
+  publicDisplayName String?
+  showPublicName    Boolean  @default(true)
   minAdvanceMinutes Int      @default(60)
   maxAdvanceDays    Int      @default(60)
   maximumAdvanceValue Int @default(60)

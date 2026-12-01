@@ -1,5 +1,8 @@
-import { BadRequestException, ConflictException, ForbiddenException, HttpException, HttpStatus, Injectable, NotFoundException } from "@nestjs/common";
+import { BadRequestException, ConflictException, FileTypeValidator, ForbiddenException, HttpException, HttpStatus, Injectable, NotFoundException } from "@nestjs/common";
 import { Prisma } from "@prisma/client";
+import { randomUUID } from "node:crypto";
+import { mkdir, writeFile } from "node:fs/promises";
+import { join } from "node:path";
 import type { RequestUser } from "../../common/auth/request-user";
 import { AuditService } from "../audit/audit.service";
 import { PrismaService } from "../prisma/prisma.service";
@@ -11,6 +14,12 @@ type Schedule = { isEnabled: boolean; startTime: string; endTime: string; interv
 const requests = new Map<string, number[]>();
 const ARGENTINA_TIMEZONE = "America/Argentina/Buenos_Aires";
 const PUBLIC_BOOKING_INTERVAL_MINUTES = 15;
+export const PUBLIC_BOOKING_LOGO_MAX_BYTES = 2 * 1024 * 1024;
+export type UploadedBookingLogo = { mimetype: string; buffer: Buffer; size: number };
+const BOOKING_LOGO_FOLDER = "restaurants/booking-logos";
+const bookingLogoExtensions = new Map([["image/jpeg", "jpg"], ["image/png", "png"], ["image/webp", "webp"]]);
+const bookingLogoFileName = /^[0-9a-f-]{36}\.(jpg|png|webp)$/;
+const bookingLogoPrefix = (restaurantId: string) => `/uploads/${BOOKING_LOGO_FOLDER}/${restaurantId}/`;
 
 function serviceDate(date: string) { return new Date(`${date}T00:00:00.000Z`); }
 function weekday(date: string, timezone: string) {
@@ -46,6 +55,21 @@ export class OnlineBookingsService {
   private restaurantScope(user: RequestUser) {
     if (user.scope !== "restaurant" || !user.restaurantId) throw new ForbiddenException("Restaurant context required");
     return user.restaurantId;
+  }
+  async uploadLogo(user: RequestUser, file?: UploadedBookingLogo) {
+    const restaurantId = this.assertOwner(user);
+    if (!file?.buffer.length || file.buffer.length > PUBLIC_BOOKING_LOGO_MAX_BYTES) {
+      throw new BadRequestException("Elegí una imagen de hasta 2 MB.");
+    }
+    const extension = bookingLogoExtensions.get(file.mimetype);
+    if (!extension || !(await new FileTypeValidator({ fileType: file.mimetype }).isValid(file))) {
+      throw new BadRequestException("El archivo tiene que ser una imagen PNG, JPG o WebP.");
+    }
+    const targetDirectory = join(process.cwd(), "uploads", BOOKING_LOGO_FOLDER, restaurantId);
+    await mkdir(targetDirectory, { recursive: true });
+    const fileName = `${randomUUID()}.${extension}`;
+    await writeFile(join(targetDirectory, fileName), file.buffer, { flag: "wx" });
+    return { path: `${bookingLogoPrefix(restaurantId)}${fileName}` };
   }
   async listSpecialServices(user: RequestUser, input: { branchId: string; serviceDate?: string }) {
     const restaurantId = this.restaurantScope(user);
@@ -159,11 +183,17 @@ export class OnlineBookingsService {
     ]);
     const windows = bookingWindows.length ? bookingWindows : legacySchedules.map((schedule) => ({ ...schedule, service: timeToMinutes(schedule.startTime) < 17 * 60 ? "lunch" as const : "dinner" as const }));
     const normalizedExceptions = exceptions.length ? exceptions : legacyExceptions.map((item) => ({ branchId: item.branchId, serviceDate: item.serviceDate, type: item.isClosed ? "closed" as const : "custom_hours" as const, windows: item.isClosed || !item.startTime || !item.endTime ? [] : [{ service: item.startTime < "17:00" ? "lunch" as const : "dinner" as const, startTime: item.startTime, endTime: item.endTime, intervalMin: item.intervalMin || 15 }] }));
-    return { restaurant, settings: settings || { isEnabled: false, coverImageUrl: null, whatsappPhone: null, accentColor: "#FF5A00", publicTheme: "classic", minAdvanceMinutes: 60, maxAdvanceDays: 60, minPartySize: 1, maxPartySize: 15, largePartyThreshold: null, agencyPartyThreshold: null, remindersEnabled: false, reminderPartySizeFrom: null, reminderHoursBefore: null }, bookingWindows: windows, exceptions: normalizedExceptions.map((item) => ({ ...item, serviceDate: item.serviceDate.toISOString().slice(0, 10) })) };
+    return { restaurant, settings: settings || { isEnabled: false, coverImageUrl: null, whatsappPhone: null, accentColor: "#FF5A00", publicTheme: "classic", publicLogoPath: null, publicDisplayName: null, showPublicName: true, minAdvanceMinutes: 60, maxAdvanceDays: 60, minPartySize: 1, maxPartySize: 15, largePartyThreshold: null, agencyPartyThreshold: null, remindersEnabled: false, reminderPartySizeFrom: null, reminderHoursBefore: null }, bookingWindows: windows, exceptions: normalizedExceptions.map((item) => ({ ...item, serviceDate: item.serviceDate.toISOString().slice(0, 10) })) };
   }
 
-  async saveOwnerConfig(user: RequestUser, input: { isEnabled: boolean; coverImageUrl?: string | null; whatsappPhone?: string | null; accentColor: string; publicTheme?: "classic" | "campo" | "bistro" | "nocturno"; minAdvanceMinutes: number; maxAdvanceDays: number; minPartySize: number; maxPartySize: number; largePartyThreshold?: number | null; agencyPartyThreshold?: number | null; remindersEnabled?: boolean; reminderPartySizeFrom?: number | null; reminderHoursBefore?: number | null; branchDurations?: Array<{ branchId: string; durationMinutes: number }>; bookingWindows: Array<{ branchId: string; weekday: number; service: "lunch" | "dinner"; isEnabled: boolean; startTime: string; endTime: string; intervalMin: number }>; exceptions: Array<{ branchId: string; serviceDate: string; type: "closed" | "custom_hours" | "fully_booked" | "booking_disabled" | "whatsapp_only"; windows?: Array<{ service: "lunch" | "dinner"; startTime: string; endTime: string; intervalMin: number }> }> }) {
+  async saveOwnerConfig(user: RequestUser, input: { isEnabled: boolean; coverImageUrl?: string | null; whatsappPhone?: string | null; accentColor: string; publicTheme?: "classic" | "campo" | "bistro" | "nocturno"; publicLogoPath?: string | null; publicDisplayName?: string | null; showPublicName?: boolean; minAdvanceMinutes: number; maxAdvanceDays: number; minPartySize: number; maxPartySize: number; largePartyThreshold?: number | null; agencyPartyThreshold?: number | null; remindersEnabled?: boolean; reminderPartySizeFrom?: number | null; reminderHoursBefore?: number | null; branchDurations?: Array<{ branchId: string; durationMinutes: number }>; bookingWindows: Array<{ branchId: string; weekday: number; service: "lunch" | "dinner"; isEnabled: boolean; startTime: string; endTime: string; intervalMin: number }>; exceptions: Array<{ branchId: string; serviceDate: string; type: "closed" | "custom_hours" | "fully_booked" | "booking_disabled" | "whatsapp_only"; windows?: Array<{ service: "lunch" | "dinner"; startTime: string; endTime: string; intervalMin: number }> }> }) {
     const restaurantId = this.assertOwner(user);
+    if (input.publicLogoPath) {
+      const prefix = bookingLogoPrefix(restaurantId);
+      if (!input.publicLogoPath.startsWith(prefix) || !bookingLogoFileName.test(input.publicLogoPath.slice(prefix.length))) {
+        throw new BadRequestException("El logo debe pertenecer a este restaurante.");
+      }
+    }
     const branchIds = new Set((await this.prisma.branch.findMany({ where: { restaurantId }, select: { id: true } })).map((item) => item.id));
     if ([...input.bookingWindows, ...input.exceptions, ...(input.branchDurations || [])].some((item) => !branchIds.has(item.branchId))) throw new ForbiddenException("Invalid branch");
     if (input.bookingWindows.some((item) => timeToMinutes(item.endTime) <= timeToMinutes(item.startTime))) throw new BadRequestException("End time must be after start time");
@@ -181,7 +211,12 @@ export class OnlineBookingsService {
         const after = next.get(key) || null;
         return JSON.stringify(before) === JSON.stringify(after) ? [] : [{ branchId: key.split(":")[0], serviceDate: key.split(":")[1], before, after }];
       });
-      const settingsData = { isEnabled: input.isEnabled, coverImageUrl: input.coverImageUrl || null, ...(input.whatsappPhone === undefined ? {} : { whatsappPhone: input.whatsappPhone || null }), accentColor: input.accentColor, publicTheme: input.publicTheme || "classic", minAdvanceMinutes: input.minAdvanceMinutes, maxAdvanceDays: input.maxAdvanceDays, minPartySize: input.minPartySize, maxPartySize: input.maxPartySize, largePartyThreshold: input.largePartyThreshold || null, agencyPartyThreshold: input.agencyPartyThreshold || null, remindersEnabled: input.remindersEnabled || false, reminderPartySizeFrom: input.remindersEnabled ? input.reminderPartySizeFrom || null : null, reminderHoursBefore: input.remindersEnabled ? input.reminderHoursBefore || null : null };
+      const branding = {
+        ...(input.publicLogoPath === undefined ? {} : { publicLogoPath: input.publicLogoPath || null }),
+        ...(input.publicDisplayName === undefined ? {} : { publicDisplayName: input.publicDisplayName?.trim() || null }),
+        ...(input.showPublicName === undefined ? {} : { showPublicName: input.showPublicName }),
+      };
+      const settingsData = { ...branding, isEnabled: input.isEnabled, coverImageUrl: input.coverImageUrl || null, ...(input.whatsappPhone === undefined ? {} : { whatsappPhone: input.whatsappPhone || null }), accentColor: input.accentColor, publicTheme: input.publicTheme || "classic", minAdvanceMinutes: input.minAdvanceMinutes, maxAdvanceDays: input.maxAdvanceDays, minPartySize: input.minPartySize, maxPartySize: input.maxPartySize, largePartyThreshold: input.largePartyThreshold || null, agencyPartyThreshold: input.agencyPartyThreshold || null, remindersEnabled: input.remindersEnabled || false, reminderPartySizeFrom: input.remindersEnabled ? input.reminderPartySizeFrom || null : null, reminderHoursBefore: input.remindersEnabled ? input.reminderHoursBefore || null : null };
       await tx.onlineBookingSettings.upsert({ where: { restaurantId }, create: { restaurantId, ...settingsData }, update: settingsData });
       await tx.restaurantCustomization.upsert({ where: { restaurantId }, create: { restaurantId }, update: { configVersion: { increment: 1 } } });
       await Promise.all((input.branchDurations || []).map((item) => tx.branch.update({ where: { id: item.branchId }, data: { onlineBookingDurationMinutes: item.durationMinutes } })));
@@ -205,7 +240,11 @@ export class OnlineBookingsService {
     const settings = restaurant.onlineBooking;
     const customization = restaurant.customization;
     const specialLunchNotice = mothersDayNotice(restaurant);
-    return { specialLunchNotice, name: restaurant.name, slug: restaurant.slug, logoUrl: restaurant.profileImageUrl, coverImageUrl: settings?.coverImageUrl || null, whatsappPhone: customization?.humanSupportWhatsapp || settings?.whatsappPhone || null, bookingWhatsappPhone: settings?.whatsappPhone || null, accentColor: settings?.accentColor || "#FF5A00", publicTheme: settings?.publicTheme || "classic", minPartySize: settings?.minPartySize || 1, maxPartySize: settings?.maxPartySize || 15, largePartyThreshold: settings?.largePartyThreshold || null, commentsEnabled: settings?.commentsEnabled ?? true, publicInfo: { address: settings?.showAddress ? customization?.address || null : null, phone: settings?.showPhone ? customization?.phone || null : null, menuUrl: settings?.showMenu ? customization?.menuUrl || null : null, instagramUrl: settings?.showInstagram ? customization?.instagramUrl || null : null, mapsUrl: settings?.showGoogleMaps ? customization?.mapsUrl || null : null }, supportedFeatures, branches: restaurant.branches.filter((branch) => branch.isEnabled && branch.publicBookingEnabled).map((branch) => ({ slug: branch.publicSlug, name: branch.publicName || branch.name })) };
+    const portalBranding = settings?.publicTheme === "nocturno" ? {
+      logoPath: settings.publicLogoPath || null,
+      displayName: settings.showPublicName === false ? null : settings.publicDisplayName || restaurant.name,
+    } : undefined;
+    return { specialLunchNotice, portalBranding, name: restaurant.name, slug: restaurant.slug, logoUrl: restaurant.profileImageUrl, coverImageUrl: settings?.coverImageUrl || null, whatsappPhone: customization?.humanSupportWhatsapp || settings?.whatsappPhone || null, bookingWhatsappPhone: settings?.whatsappPhone || null, accentColor: settings?.accentColor || "#FF5A00", publicTheme: settings?.publicTheme || "classic", minPartySize: settings?.minPartySize || 1, maxPartySize: settings?.maxPartySize || 15, largePartyThreshold: settings?.largePartyThreshold || null, commentsEnabled: settings?.commentsEnabled ?? true, publicInfo: { address: settings?.showAddress ? customization?.address || null : null, phone: settings?.showPhone ? customization?.phone || null : null, menuUrl: settings?.showMenu ? customization?.menuUrl || null : null, instagramUrl: settings?.showInstagram ? customization?.instagramUrl || null : null, mapsUrl: settings?.showGoogleMaps ? customization?.mapsUrl || null : null }, supportedFeatures, branches: restaurant.branches.filter((branch) => branch.isEnabled && branch.publicBookingEnabled).map((branch) => ({ slug: branch.publicSlug, name: branch.publicName || branch.name })) };
   }
 
   async availability(slug: string, input: { branch: string; date: string; partySize: number; preferredFeatures: PreferredFeature[] }, ip: string, skipLimit = false) {

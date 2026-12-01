@@ -1,16 +1,21 @@
-import { Body, Controller, Get, Param, Post, Put, Query, Req } from "@nestjs/common";
+import { Body, Controller, Get, Param, Post, Put, Query, Req, UploadedFile, UseInterceptors } from "@nestjs/common";
+import { FileInterceptor } from "@nestjs/platform-express";
 import { z } from "zod";
 import { CurrentUser } from "../../common/auth/current-user.decorator";
 import { Public } from "../../common/auth/public.decorator";
 import type { RequestUser } from "../../common/auth/request-user";
+import { Roles } from "../../common/auth/roles.decorator";
 import { preferredFeaturesSchema } from "../reservations/preferred-features";
-import { OnlineBookingsService } from "./online-bookings.service";
+import { OnlineBookingsService, PUBLIC_BOOKING_LOGO_MAX_BYTES, type UploadedBookingLogo } from "./online-bookings.service";
 
 const clock = z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/);
 const specialServicesSchema = z.object({ branchId: z.string().min(1), serviceDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/), services: z.array(z.object({ id: z.string().min(1).optional(), label: z.string().trim().min(1).max(80), startTime: clock, endTime: clock })).min(2).max(12) });
 const configSchema = z.object({
   isEnabled: z.boolean(), coverImageUrl: z.string().url().max(1000).nullable().optional(), whatsappPhone: z.string().trim().regex(/^\+?[0-9\s()\-]{7,30}$/).nullable().optional(),
   accentColor: z.string().regex(/^#[0-9a-fA-F]{6}$/), publicTheme: z.enum(["classic", "campo", "bistro", "nocturno"]).optional().default("classic"), minAdvanceMinutes: z.number().int().min(0).max(10080),
+  publicLogoPath: z.string().max(300).nullable().optional(),
+  publicDisplayName: z.string().trim().max(100).nullable().optional(),
+  showPublicName: z.boolean().optional(),
   maxAdvanceDays: z.number().int().min(1).max(365), minPartySize: z.number().int().min(1).max(100), maxPartySize: z.number().int().min(1).max(100), largePartyThreshold: z.number().int().min(1).max(1000).nullable().optional(), agencyPartyThreshold: z.number().int().min(1).max(1000).nullable().optional(), remindersEnabled: z.boolean().optional().default(false), reminderPartySizeFrom: z.number().int().min(1).max(1000).nullable().optional(), reminderHoursBefore: z.number().int().min(1).max(720).nullable().optional(),
   branchDurations: z.array(z.object({ branchId: z.string().min(1), durationMinutes: z.number().int().min(15).max(720) })).max(100).optional(),
   bookingWindows: z.array(z.object({ branchId: z.string().min(1), weekday: z.number().int().min(0).max(6), service: z.enum(["lunch", "dinner"]), isEnabled: z.boolean(), startTime: clock, endTime: clock, intervalMin: z.number().int().min(5).max(180) })).max(140),
@@ -26,6 +31,12 @@ export class OnlineBookingsController {
   constructor(private readonly service: OnlineBookingsService) {}
   @Get() get(@CurrentUser() user: RequestUser) { return this.service.getOwnerConfig(user); }
   @Put() save(@CurrentUser() user: RequestUser, @Body() body: unknown) { return this.service.saveOwnerConfig(user, configSchema.parse(body)); }
+  @Post("logo")
+  @Roles("restaurant_owner")
+  @UseInterceptors(FileInterceptor("file", { limits: { fileSize: PUBLIC_BOOKING_LOGO_MAX_BYTES } }))
+  uploadLogo(@CurrentUser() user: RequestUser, @UploadedFile() file?: UploadedBookingLogo) {
+    return this.service.uploadLogo(user, file);
+  }
   @Get("special-services") specialServices(@CurrentUser() user: RequestUser, @Query() query: unknown) { return this.service.listSpecialServices(user, z.object({ branchId: z.string().min(1), serviceDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional() }).parse(query)); }
   @Put("special-services") saveSpecialServices(@CurrentUser() user: RequestUser, @Body() body: unknown) { return this.service.saveSpecialServices(user, specialServicesSchema.parse(body)); }
 }
