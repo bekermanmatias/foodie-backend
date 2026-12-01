@@ -487,6 +487,9 @@ model OnlineBookingSettings {
   accentColor       String   @default("#FF5A00")
   publicTheme       String   @default("classic")
   publicLogoPath    String?
+  publicLogoSize    String   @default("medium")
+  publicLogoBackground String @default("transparent")
+  publicLogoContrast String  @default("original")
   publicDisplayName String?
   showPublicName    Boolean  @default(true)
   minAdvanceMinutes Int      @default(60)

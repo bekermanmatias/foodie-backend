@@ -51,25 +51,36 @@ test("portal branding belongs to the restaurant and omitted settings are preserv
   const first = owner("first");
   const second = owner("second");
   const path = `/uploads/restaurants/booking-logos/first/${randomUUID()}.png`;
+  const defaultAppearance = { size: "medium", background: "transparent", contrast: "original" };
+  const logoAppearance = { size: "large", background: "light", contrast: "inverted" };
   assert.equal((await admin.get(first)).settings.showPublicName, true);
   await admin.save(second, settings);
   await assert.rejects(admin.save(second, { ...settings, publicLogoPath: path }), { status: 400 });
+  assert.throws(() => admin.save(first, { ...settings, publicLogoContrast: "custom" }));
 
-  const saved = await admin.save(first, { ...settings, publicLogoPath: path, publicDisplayName: "  Salón del Campo  ", showPublicName: true });
+  const saved = await admin.save(first, {
+    ...settings,
+    publicLogoPath: path,
+    publicLogoSize: logoAppearance.size,
+    publicLogoBackground: logoAppearance.background,
+    publicLogoContrast: logoAppearance.contrast,
+    publicDisplayName: "  Salón del Campo  ",
+    showPublicName: true,
+  });
   assert.equal(saved.settings.publicDisplayName, "Salón del Campo");
-  assert.deepEqual((await portal.profile("first")).portalBranding, { logoPath: path, displayName: "Salón del Campo" });
-  assert.deepEqual((await portal.profile("second")).portalBranding, { logoPath: null, displayName: "Nombre del restaurante" });
+  assert.deepEqual((await portal.profile("first")).portalBranding, { logoPath: path, displayName: "Salón del Campo", logoAppearance });
+  assert.deepEqual((await portal.profile("second")).portalBranding, { logoPath: null, displayName: "Nombre del restaurante", logoAppearance: defaultAppearance });
 
   await admin.save(first, { ...settings, showPublicName: false });
-  assert.deepEqual((await portal.profile("first")).portalBranding, { logoPath: path, displayName: null });
+  assert.deepEqual((await portal.profile("first")).portalBranding, { logoPath: path, displayName: null, logoAppearance });
   await admin.save(first, settings);
   assert.equal((await admin.get(first)).settings.publicDisplayName, "Salón del Campo");
-  assert.deepEqual((await portal.profile("first")).portalBranding, { logoPath: path, displayName: null });
+  assert.deepEqual((await portal.profile("first")).portalBranding, { logoPath: path, displayName: null, logoAppearance });
 
   await admin.save(first, { ...settings, publicTheme: "classic" });
   assert.equal((await portal.profile("first")).portalBranding, undefined);
   await admin.save(first, { ...settings, publicLogoPath: null, publicDisplayName: "", showPublicName: true });
-  assert.deepEqual((await portal.profile("first")).portalBranding, { logoPath: null, displayName: "Nombre del restaurante" });
+  assert.deepEqual((await portal.profile("first")).portalBranding, { logoPath: null, displayName: "Nombre del restaurante", logoAppearance });
 });
 
 test("only the owner can upload an image and the image contents must match its type", async () => {
