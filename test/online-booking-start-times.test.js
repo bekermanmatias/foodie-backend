@@ -33,6 +33,7 @@ test("one overnight service can be saved and offered as the only public arrival 
   const settings = { isEnabled: true, accentColor: "#FF5A00", minPartySize: 1, maxPartySize: 10, maxAdvanceDays: 180, minAdvanceMinutes: 0 };
   const restaurant = { id: user.restaurantId, isActive: true, onlineBooking: settings };
   const config = { ...settings, bookingWindows: [], exceptions: [{ branchId: branch.id, serviceDate: date, type: "custom_hours", windows: [] }] };
+  const lunchWindow = { service: "lunch", startTime: "12:00", endTime: "12:15", intervalMin: 15 };
   const serviceDate = new Date(`${date}T00:00:00.000Z`);
   const special = { label: "Navidad", startTime: "19:00", endTime: "00:30" };
   let saved;
@@ -48,7 +49,7 @@ test("one overnight service can be saved and offered as the only public arrival 
     onlineBookingSettings: { findUnique: async () => settings, upsert: async () => {} },
     restaurantCustomization: { upsert: async () => {} },
     onlineBookingSchedule: { deleteMany: async () => {} },
-    bookingWindow: { deleteMany: async () => {} },
+    bookingWindow: { deleteMany: async () => {}, findMany: async () => [{ isEnabled: true, ...lunchWindow }] },
     bookingException: {
       findMany: async () => [],
       deleteMany: async () => {},
@@ -64,8 +65,8 @@ test("one overnight service can be saved and offered as the only public arrival 
   let created;
   reservations.findAvailableRoomForRestaurant = async (input) => {
     const service = await reservations.resolveSpecialService(user.restaurantId, branch.id, serviceDate, input.serviceTime);
-    assert.equal(service.durationMinutes, 330);
-    assert.equal(input.durationMinutes, 330);
+    assert.equal(input.durationMinutes, service?.durationMinutes ?? branch.onlineBookingDurationMinutes);
+    if (service) assert.equal(service.durationMinutes, 330);
     return { roomId: "room" };
   };
   reservations.createReservationForRestaurant = async (_restaurantId, input) => {
@@ -90,6 +91,25 @@ test("one overnight service can be saved and offered as the only public arrival 
   }
   await service.createPublicReservation("slug", { ...input, time: "19:00" }, "overnight");
   assert.equal(created.durationMinutes, 330);
+
+  const saveChoice = (publicSpecialServicesOnly, windows) => owner.save(user, {
+    ...config,
+    exceptions: [{ ...config.exceptions[0], windows, publicSpecialServicesOnly }]
+  });
+  await saveChoice(true, [lunchWindow]);
+  assert.equal(exception.publicSpecialServicesOnly, true);
+  assert.deepEqual(exception.windows, [lunchWindow]);
+  assert.deepEqual((await service.availability("slug", query, "checked")).slots.map(({ time }) => time), ["19:00"]);
+  await assert.rejects(service.createPublicReservation("slug", { ...input, time: "12:00" }, "checked"), { status: 409 });
+
+  await saveChoice(false, exception.windows);
+  assert.equal(exception.publicSpecialServicesOnly, false);
+  assert.deepEqual(exception.windows, [lunchWindow]);
+  const expectedStarts = ["12:00", "12:15", "19:00"];
+  assert.deepEqual((await service.availability("slug", query, "unchecked")).slots.map(({ time }) => time), expectedStarts);
+
+  await saveChoice(false, []);
+  assert.deepEqual((await service.availability("slug", query, "use-weekly")).slots.map(({ time }) => time), expectedStarts);
 });
 
 test("a table reserved until 00:30 is unavailable on both sides of midnight", async () => {

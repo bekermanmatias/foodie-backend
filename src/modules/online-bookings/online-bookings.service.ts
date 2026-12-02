@@ -1,5 +1,5 @@
 import { BadRequestException, ConflictException, FileTypeValidator, ForbiddenException, HttpException, HttpStatus, Injectable, NotFoundException } from "@nestjs/common";
-import { Prisma } from "@prisma/client";
+import { Prisma, type BookingExceptionType } from "@prisma/client";
 import { randomUUID } from "node:crypto";
 import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -12,6 +12,13 @@ import { ReservationsService } from "../reservations/reservations.service";
 import { mothersDayNotice, publicBookingTimeAllowed } from "./mothers-day";
 
 type Schedule = { isEnabled: boolean; startTime: string; endTime: string; intervalMin: number; service?: "lunch" | "dinner"; durationMinutes?: number; turnoverMinutes?: number; label?: string; specialServiceId?: string };
+type BookingExceptionInput = {
+  branchId: string;
+  serviceDate: string;
+  type: BookingExceptionType;
+  windows?: Array<{ service: "lunch" | "dinner"; startTime: string; endTime: string; intervalMin: number }>;
+  publicSpecialServicesOnly?: boolean | null;
+};
 const requests = new Map<string, number[]>();
 const ARGENTINA_TIMEZONE = "America/Argentina/Buenos_Aires";
 const PUBLIC_BOOKING_INTERVAL_MINUTES = 15;
@@ -28,6 +35,19 @@ function weekday(date: string, timezone: string) {
   return ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"].indexOf(day);
 }
 function minutesToTime(value: number) { return `${String(Math.floor(value / 60)).padStart(2, "0")}:${String(value % 60).padStart(2, "0")}`; }
+
+function publicSpecialServicesOnly(exception: { publicSpecialServicesOnly?: boolean | null; windows?: unknown }) {
+  // Older exceptions restrict the portal to special services when their window list is empty.
+  return exception.publicSpecialServicesOnly ?? (!Array.isArray(exception.windows) || !exception.windows.length);
+}
+
+function exceptionAuditState(exception: { type: BookingExceptionType; windows: Prisma.JsonValue; publicSpecialServicesOnly?: boolean | null }) {
+  return {
+    type: exception.type,
+    windows: exception.windows || [],
+    ...(exception.type === "custom_hours" ? { publicSpecialServicesOnly: publicSpecialServicesOnly(exception) } : {})
+  };
+}
 
 // Weekly/custom windows describe arrival times, offered every 15 minutes and
 // including the configured end time. Special services reserve the whole
@@ -125,15 +145,17 @@ export class OnlineBookingsService {
     const specialServices = await this.prisma.specialService.findMany({ where: { restaurantId, branchId, serviceDate: serviceDate(date) }, orderBy: { position: "asc" } });
     const exception = await this.prisma.bookingException.findFirst({ where: { restaurantId, branchId, serviceDate: serviceDate(date) } });
     if (exception && exception.type !== "custom_hours") return [];
+    const customWindows = Array.isArray(exception?.windows) ? exception.windows : [];
     let regular: Schedule[];
-    if (exception) {
-      const windows = Array.isArray(exception.windows) ? exception.windows : [];
-      regular = windows.filter((item): item is { startTime: string; endTime: string; intervalMin?: number; service?: "lunch" | "dinner" } => Boolean(item && typeof item === "object" && "startTime" in item && "endTime" in item)).map((item) => ({ isEnabled: true, startTime: item.startTime, endTime: item.endTime, intervalMin: item.intervalMin || 15, service: item.service }));
+    if (exception && publicSpecialServicesOnly(exception)) {
+      regular = [];
+    } else if (customWindows.length) {
+      regular = customWindows.filter((item): item is { startTime: string; endTime: string; intervalMin?: number; service?: "lunch" | "dinner" } => Boolean(item && typeof item === "object" && "startTime" in item && "endTime" in item)).map((item) => ({ isEnabled: true, startTime: item.startTime, endTime: item.endTime, intervalMin: item.intervalMin || 15, service: item.service }));
     } else {
       const windows = await this.prisma.bookingWindow.findMany({ where: { restaurantId, branchId, weekday: weekday(date, timezone) }, orderBy: [{ service: "asc" }, { startTime: "asc" }] });
       if (windows.length) regular = windows.filter((window) => window.isEnabled);
       else {
-        const legacy = await this.prisma.onlineBookingException.findFirst({ where: { restaurantId, branchId, serviceDate: serviceDate(date) } });
+        const legacy = exception ? null : await this.prisma.onlineBookingException.findFirst({ where: { restaurantId, branchId, serviceDate: serviceDate(date) } });
         if (legacy) regular = legacy.isClosed || !legacy.startTime || !legacy.endTime || !legacy.intervalMin ? [] : [{ isEnabled: true, startTime: legacy.startTime, endTime: legacy.endTime, intervalMin: legacy.intervalMin }];
         else {
           const legacySchedule = await this.prisma.onlineBookingSchedule.findFirst({ where: { restaurantId, branchId, weekday: weekday(date, timezone), isEnabled: true } });
@@ -193,7 +215,7 @@ export class OnlineBookingsService {
     return { restaurant, settings: settings || { isEnabled: false, coverImageUrl: null, whatsappPhone: null, accentColor: "#FF5A00", publicTheme: "classic", publicLogoPath: null, publicLogoSize: "medium", publicLogoBackground: "transparent", publicLogoContrast: "original", publicDisplayName: null, showPublicName: true, minAdvanceMinutes: 60, maxAdvanceDays: 60, minPartySize: 1, maxPartySize: 15, largePartyThreshold: null, agencyPartyThreshold: null, remindersEnabled: false, reminderPartySizeFrom: null, reminderHoursBefore: null }, bookingWindows: windows, exceptions: normalizedExceptions.map((item) => ({ ...item, serviceDate: item.serviceDate.toISOString().slice(0, 10) })) };
   }
 
-  async saveOwnerConfig(user: RequestUser, input: { isEnabled: boolean; coverImageUrl?: string | null; whatsappPhone?: string | null; accentColor: string; publicTheme?: "classic" | "campo" | "bistro" | "nocturno"; publicLogoPath?: string | null; publicLogoSize?: "small" | "medium" | "large"; publicLogoBackground?: "transparent" | "light" | "dark"; publicLogoContrast?: "original" | "inverted"; publicDisplayName?: string | null; showPublicName?: boolean; minAdvanceMinutes: number; maxAdvanceDays: number; minPartySize: number; maxPartySize: number; largePartyThreshold?: number | null; agencyPartyThreshold?: number | null; remindersEnabled?: boolean; reminderPartySizeFrom?: number | null; reminderHoursBefore?: number | null; branchDurations?: Array<{ branchId: string; durationMinutes: number }>; bookingWindows: Array<{ branchId: string; weekday: number; service: "lunch" | "dinner"; isEnabled: boolean; startTime: string; endTime: string; intervalMin: number }>; exceptions: Array<{ branchId: string; serviceDate: string; type: "closed" | "custom_hours" | "fully_booked" | "booking_disabled" | "whatsapp_only"; windows?: Array<{ service: "lunch" | "dinner"; startTime: string; endTime: string; intervalMin: number }> }> }) {
+  async saveOwnerConfig(user: RequestUser, input: { isEnabled: boolean; coverImageUrl?: string | null; whatsappPhone?: string | null; accentColor: string; publicTheme?: "classic" | "campo" | "bistro" | "nocturno"; publicLogoPath?: string | null; publicLogoSize?: "small" | "medium" | "large"; publicLogoBackground?: "transparent" | "light" | "dark"; publicLogoContrast?: "original" | "inverted"; publicDisplayName?: string | null; showPublicName?: boolean; minAdvanceMinutes: number; maxAdvanceDays: number; minPartySize: number; maxPartySize: number; largePartyThreshold?: number | null; agencyPartyThreshold?: number | null; remindersEnabled?: boolean; reminderPartySizeFrom?: number | null; reminderHoursBefore?: number | null; branchDurations?: Array<{ branchId: string; durationMinutes: number }>; bookingWindows: Array<{ branchId: string; weekday: number; service: "lunch" | "dinner"; isEnabled: boolean; startTime: string; endTime: string; intervalMin: number }>; exceptions: BookingExceptionInput[] }) {
     const restaurantId = this.assertOwner(user);
     if (input.publicLogoPath) {
       const prefix = bookingLogoPrefix(restaurantId);
@@ -210,20 +232,28 @@ export class OnlineBookingsService {
     const bookingWhatsappPhone = input.whatsappPhone === undefined ? currentSettings?.whatsappPhone : input.whatsappPhone;
     if (input.exceptions.some((item) => item.type === "whatsapp_only") && !bookingWhatsappPhone?.replace(/\D/g, "")) throw new BadRequestException("Configurá el WhatsApp de reservas antes de activar Solo WhatsApp.");
     await this.prisma.$transaction(async (tx) => {
-      const specialOnlyDates = input.exceptions.filter((item) => item.type === "custom_hours" && !item.windows?.length);
-      if (specialOnlyDates.length) {
+      const datesRequiringServices = input.exceptions.filter((item) => item.type === "custom_hours" && (publicSpecialServicesOnly(item) || !item.windows?.length));
+      if (datesRequiringServices.length) {
         const services = await tx.specialService.findMany({
-          where: { restaurantId, OR: specialOnlyDates.map((item) => ({ branchId: item.branchId, serviceDate: serviceDate(item.serviceDate) })) },
+          where: { restaurantId, OR: datesRequiringServices.map((item) => ({ branchId: item.branchId, serviceDate: serviceDate(item.serviceDate) })) },
           select: { branchId: true, serviceDate: true }
         });
         const configured = new Set(services.map((item) => `${item.branchId}:${item.serviceDate.toISOString().slice(0, 10)}`));
-        if (specialOnlyDates.some((item) => !configured.has(`${item.branchId}:${item.serviceDate}`))) {
+        if (datesRequiringServices.some((item) => !configured.has(`${item.branchId}:${item.serviceDate}`))) {
           throw new BadRequestException("Agregá al menos un servicio especial para cada sede y fecha con Horario especial.");
         }
       }
-      const oldExceptions = await tx.bookingException.findMany({ where: { restaurantId }, select: { branchId: true, serviceDate: true, type: true, windows: true } });
-      const previous = new Map(oldExceptions.map((item) => [`${item.branchId}:${item.serviceDate.toISOString().slice(0, 10)}`, { type: item.type, windows: item.windows || [] }]));
-      const next = new Map(input.exceptions.map((item) => [`${item.branchId}:${item.serviceDate}`, { type: item.type, windows: item.type === "custom_hours" ? item.windows || [] : [] }]));
+      const oldExceptions = await tx.bookingException.findMany({ where: { restaurantId }, select: { branchId: true, serviceDate: true, type: true, windows: true, publicSpecialServicesOnly: true } });
+      const nextExceptions = input.exceptions.map((item) => ({
+        restaurantId,
+        branchId: item.branchId,
+        serviceDate: serviceDate(item.serviceDate),
+        type: item.type,
+        windows: item.type === "custom_hours" ? item.windows || [] : [],
+        publicSpecialServicesOnly: item.type === "custom_hours" ? item.publicSpecialServicesOnly ?? null : null
+      }));
+      const previous = new Map(oldExceptions.map((item) => [`${item.branchId}:${item.serviceDate.toISOString().slice(0, 10)}`, exceptionAuditState(item)]));
+      const next = new Map(nextExceptions.map((item) => [`${item.branchId}:${item.serviceDate.toISOString().slice(0, 10)}`, exceptionAuditState(item)]));
       const changes = [...new Set([...previous.keys(), ...next.keys()])].flatMap((key) => {
         const before = previous.get(key) || null;
         const after = next.get(key) || null;
@@ -245,7 +275,7 @@ export class OnlineBookingsService {
       await tx.bookingWindow.deleteMany({ where: { restaurantId } });
       if (input.bookingWindows.length) await tx.bookingWindow.createMany({ data: input.bookingWindows.map((item) => ({ ...item, restaurantId })) });
       await tx.bookingException.deleteMany({ where: { restaurantId } });
-      if (input.exceptions.length) await tx.bookingException.createMany({ data: input.exceptions.map((item) => ({ restaurantId, branchId: item.branchId, serviceDate: serviceDate(item.serviceDate), type: item.type, windows: item.type === "custom_hours" ? item.windows || [] : [] })) });
+      if (nextExceptions.length) await tx.bookingException.createMany({ data: nextExceptions });
       await tx.auditLog.create({ data: { action: "online_booking.updated", targetType: "restaurant", targetId: restaurantId, restaurantId, restaurantUserId: user.sub, metadata: { exceptionChanges: changes } as Prisma.InputJsonValue } });
     });
     return this.getOwnerConfig(user);

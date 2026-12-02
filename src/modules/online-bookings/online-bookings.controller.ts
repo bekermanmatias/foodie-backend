@@ -22,7 +22,13 @@ const configSchema = z.object({
   maxAdvanceDays: z.number().int().min(1).max(365), minPartySize: z.number().int().min(1).max(100), maxPartySize: z.number().int().min(1).max(100), largePartyThreshold: z.number().int().min(1).max(1000).nullable().optional(), agencyPartyThreshold: z.number().int().min(1).max(1000).nullable().optional(), remindersEnabled: z.boolean().optional().default(false), reminderPartySizeFrom: z.number().int().min(1).max(1000).nullable().optional(), reminderHoursBefore: z.number().int().min(1).max(720).nullable().optional(),
   branchDurations: z.array(z.object({ branchId: z.string().min(1), durationMinutes: z.number().int().min(15).max(720) })).max(100).optional(),
   bookingWindows: z.array(z.object({ branchId: z.string().min(1), weekday: z.number().int().min(0).max(6), service: z.enum(["lunch", "dinner"]), isEnabled: z.boolean(), startTime: clock, endTime: clock, intervalMin: z.number().int().min(5).max(180) })).max(140),
-  exceptions: z.array(z.object({ branchId: z.string().min(1), serviceDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/), type: z.enum(["closed", "custom_hours", "fully_booked", "booking_disabled", "whatsapp_only"]), windows: z.array(z.object({ service: z.enum(["lunch", "dinner"]), startTime: clock, endTime: clock, intervalMin: z.number().int().min(5).max(180) })).max(2).optional() })).max(365)
+  exceptions: z.array(z.object({
+    branchId: z.string().min(1),
+    serviceDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+    type: z.enum(["closed", "custom_hours", "fully_booked", "booking_disabled", "whatsapp_only"]),
+    windows: z.array(z.object({ service: z.enum(["lunch", "dinner"]), startTime: clock, endTime: clock, intervalMin: z.number().int().min(5).max(180) })).max(2).optional(),
+    publicSpecialServicesOnly: z.boolean().nullable().optional()
+  })).max(365)
 })
   .refine((value) => value.maxPartySize >= value.minPartySize, "Invalid party size range")
   .refine((value) => !value.remindersEnabled || (value.reminderPartySizeFrom && value.reminderHoursBefore), "Reminder configuration is required when reminders are enabled")

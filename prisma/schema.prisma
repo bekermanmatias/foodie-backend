@@ -599,6 +599,7 @@ model BookingException {
   serviceDate DateTime
   type BookingExceptionType
   windows Json?
+  publicSpecialServicesOnly Boolean?
   restaurant Restaurant @relation(fields: [restaurantId], references: [id], onDelete: Cascade)
   branch Branch @relation(fields: [branchId], references: [id], onDelete: Cascade)
   @@unique([branchId, serviceDate])
