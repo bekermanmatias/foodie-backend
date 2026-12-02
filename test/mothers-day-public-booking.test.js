@@ -1,6 +1,10 @@
-const { test } = require("node:test");
+const { beforeEach, test } = require("node:test");
 const assert = require("node:assert/strict");
 const { OnlineBookingsService } = require("../dist/modules/online-bookings/online-bookings.service.js");
+
+beforeEach((context) => {
+  context.mock.timers.enable({ apis: ["Date"], now: new Date("2026-10-17T12:00:00-03:00") });
+});
 
 function fixture({ special = true, dinner = true, name = "Estilo Campo", slug = "estilo-campo" } = {}) {
   const branch = { id: "branch", publicSlug: "puerto-madero", name: "Puerto Madero", isEnabled: true, publicBookingEnabled: true, onlineBookingDurationMinutes: 120 };
@@ -24,9 +28,6 @@ function fixture({ special = true, dinner = true, name = "Estilo Campo", slug = 
     findAvailableRoomForRestaurant: async () => ({ roomId: "room" }),
     createReservationForRestaurant: async (_, data) => { created.push(data); return { code: "ABC123", serviceTime: data.serviceTime, partySize: data.partySize }; }
   }, {});
-  // Keep event policy tests independent of the day on which the suite runs.
-  service.validateWindow = () => {};
-  service.meetsAdvance = () => true;
   const input = { branch: branch.publicSlug, date: "2026-10-18", partySize: 2, preferredFeatures: [], fullName: "Test Guest", phone: "1234567" };
   return { service, input, created, prisma };
 }

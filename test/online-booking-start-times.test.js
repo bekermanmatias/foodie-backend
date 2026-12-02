@@ -25,7 +25,7 @@ test("special services keep their full reserved duration within each turn", () =
   assert.deepEqual(tooShort, []);
 });
 
-test("one overnight service can be saved and offered as the only public arrival for a date", async () => {
+test("a single special service supports fixed, flexible and next-day public arrivals", async (context) => {
   const month = new Date(Date.UTC(new Date().getUTCFullYear(), new Date().getUTCMonth() + 2, 1)).toISOString().slice(0, 7);
   const date = `${month}-25`;
   const user = { sub: "owner", scope: "restaurant", role: "restaurant_owner", restaurantId: "restaurant" };
@@ -137,14 +137,36 @@ test("one overnight service can be saved and offered as the only public arrival 
   await assert.rejects(updateService({ endTime: "00:00", lastArrivalTime: "19:30" }), { status: 409 });
   await assert.rejects(updateService({ endTime: "00:00", lastArrivalTime: null }), { status: 409 });
   await updateService({ endTime: "00:00", lastArrivalTime: "20:00" });
+
+  saved.reservations = [];
+  await assert.rejects(updateService({ endTime: "00:30", lastArrivalTime: "00:30" }), { status: 400 });
+  await updateService({ endTime: "00:30", lastArrivalTime: "00:00" });
+  const overnight = await service.availability("slug", query, "midnight-arrival");
+  assert.deepEqual(overnight.slots.slice(-3), [
+    { time: "23:30", available: true, departureTime: "00:30" },
+    { time: "23:45", available: true, departureTime: "00:30" },
+    { time: "00:00", available: true, departureTime: "00:30", arrivesNextDay: true }
+  ]);
+  assert.equal((await reservations.resolveSpecialService(user.restaurantId, branch.id, serviceDate, "00:00")).arrivesNextDay, true);
+  await assert.rejects(service.createPublicReservation("slug", { ...input, time: "00:15" }, "midnight-arrival"), { status: 409 });
+  const confirmation = await service.createPublicReservation("slug", { ...input, time: "00:00" }, "midnight-arrival");
+  assert.equal(confirmation.date, `${month}-26`);
+  assert.equal(created.serviceDate, date);
+  assert.equal(created.durationMinutes, 30);
+
+  context.mock.timers.enable({ apis: ["Date"], now: new Date(`${date}T23:50:00-03:00`) });
+  settings.minAdvanceMinutes = 15;
+  assert.deepEqual((await service.availability("slug", query, "midnight-cutoff")).slots, []);
+  settings.minAdvanceMinutes = 0;
+  assert.deepEqual((await service.availability("slug", query, "midnight-cutoff")).slots.map(({ time }) => time), ["00:00"]);
 });
 
 test("a table reserved until 00:30 is unavailable on both sides of midnight", async () => {
   const night = new Date("2026-12-25");
   const morning = new Date("2026-12-26");
   const table = { id: "table", seats: 2 };
-  const booking = (serviceDate, serviceTime, durationMinutes) => ({
-    serviceDate, serviceTime, durationMinutes, turnoverMinutes: 0, tables: [{ tableId: table.id }]
+  const booking = (serviceDate, serviceTime, durationMinutes, arrivesNextDay = false) => ({
+    serviceDate, serviceTime, durationMinutes, arrivesNextDay, turnoverMinutes: 0, tables: [{ tableId: table.id }]
   });
   let reservations = [booking(night, "19:00", 330)];
   const prisma = {
@@ -156,14 +178,19 @@ test("a table reserved until 00:30 is unavailable on both sides of midnight", as
     reservationRoomAssignment: { findMany: async () => [] }
   };
   const service = new ReservationsService(prisma, {}, {});
-  const availability = (serviceDate, serviceTime, durationMinutes) => service.listAvailableTables(prisma, {
-    restaurantId: "restaurant", roomId: "room", partySize: 2, serviceDate, serviceTime, durationMinutes
+  const availability = (serviceDate, serviceTime, durationMinutes, arrivesNextDay = false) => service.listAvailableTables(prisma, {
+    restaurantId: "restaurant", roomId: "room", partySize: 2, serviceDate, serviceTime, durationMinutes, arrivesNextDay
   });
 
   assert.deepEqual(await availability(morning, "00:15", 180), []);
   assert.deepEqual(await availability(morning, "00:30", 180), [table]);
   reservations = [booking(morning, "00:15", 180)];
   assert.deepEqual(await availability(night, "19:00", 330), []);
+  assert.deepEqual(await availability(night, "00:00", 30, true), []);
+  reservations = [booking(night, "00:00", 30, true)];
+  assert.deepEqual(await availability(night, "00:00", 180), [table]);
+  assert.deepEqual(await availability(morning, "00:15", 180), []);
+  assert.deepEqual(await availability(morning, "00:30", 180), [table]);
 });
 
 test("calendar, availability and creation agree on weekly and special-service starts", async () => {

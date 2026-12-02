@@ -634,6 +634,7 @@ model Reservation {
   specialServiceId String?
   serviceDate    DateTime
   serviceTime    String              @default("20:00")
+  arrivesNextDay Boolean             @default(false)
   preferredZone  String?
   notes          String?
   source         ReservationSource   @default(admin)

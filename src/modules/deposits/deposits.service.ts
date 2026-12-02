@@ -4,6 +4,7 @@ import { Prisma } from "@prisma/client";
 import { randomUUID } from "node:crypto";
 import type { RequestUser } from "../../common/auth/request-user";
 import { requireFeature, requireExternalAccess, restaurantFeatures } from "../../common/restaurant-features";
+import { shiftServiceDate } from "../../common/utils/service-clock";
 import { PrismaService } from "../prisma/prisma.service";
 import { ReservationsService } from "../reservations/reservations.service";
 import { depositActor } from "./deposit-access";
@@ -267,8 +268,10 @@ export class DepositsService {
       const deposit = await tx.reservationDeposit.findFirst({ where: { restaurantId, reservationId: delivery.reservationId }, include: { reservation: true, restaurant: true } });
       if (!deposit?.confirmationAt || deposit.reservation.status !== "confirmed" || deposit.paidAmount.lt(deposit.requiredAmount) || !deposit.restaurant.chatPhoneNumberId) throw new ConflictException("La reserva no permite enviar una confirmación");
       await tx.depositDelivery.update({ where: { id: eventId }, data: { status: "dispatching" } });
-      return { alreadySent: false, eventId, phone: deposit.reservation.phone, channelId: deposit.restaurant.chatPhoneNumberId,
-        message: `Tu reserva ${deposit.reservation.code} está confirmada para el ${deposit.reservation.serviceDate.toISOString().slice(0, 10)} a las ${deposit.reservation.serviceTime}, para ${deposit.reservation.partySize} personas. ¡Te esperamos!` };
+      const reservation = deposit.reservation;
+      const date = shiftServiceDate(reservation.serviceDate, reservation.arrivesNextDay ? 1 : 0).toISOString().slice(0, 10);
+      return { alreadySent: false, eventId, phone: reservation.phone, channelId: deposit.restaurant.chatPhoneNumberId,
+        message: `Tu reserva ${reservation.code} está confirmada para el ${date} a las ${reservation.serviceTime}, para ${reservation.partySize} personas. ¡Te esperamos!` };
     });
   }
   async finishDelivery(restaurantId: string, eventId: string, messageId: string) {

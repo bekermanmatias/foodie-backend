@@ -42,7 +42,7 @@ function availabilityService(usage = "partial") {
     serviceState: { findMany: async () => [] },
     tableCombination: { findMany: async () => [] }
   });
-  service.prisma.reservationRoomAssignment.findMany = async () => [{ allocatedCovers: 2, reservation: { serviceTime: "13:00", durationMinutes: 180, turnoverMinutes: 0 } }];
+  service.prisma.reservationRoomAssignment.findMany = async () => [{ usage: "partial", allocatedCovers: 2, reservation: { serviceDate: date, serviceTime: "13:00", durationMinutes: 180, turnoverMinutes: 0 } }];
   service.resolveSpecialService = async () => null;
   return service;
 }

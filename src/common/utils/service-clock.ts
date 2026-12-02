@@ -13,18 +13,36 @@ export function specialServiceEndMinutes(startTime: string, endTime: string) {
   return end < timeToMinutes(startTime) ? end + MINUTES_PER_DAY : end;
 }
 
+export function specialServiceTimeMinutes(service: ServiceWindow, time: string) {
+  return timeToMinutes(time) + (service.endTime < service.startTime && time < service.startTime ? MINUTES_PER_DAY : 0);
+}
+
+export function reservationStartMinutes(time: string, arrivesNextDay?: boolean) {
+  return timeToMinutes(time) + (arrivesNextDay ? MINUTES_PER_DAY : 0);
+}
+
+export function shiftServiceDate(date: Date, days: number) {
+  return new Date(date.getTime() + days * MINUTES_PER_DAY * 60_000);
+}
+
 export function isWithinSpecialService(service: ServiceWindow, time: string) {
-  return time >= service.startTime && timeToMinutes(time) < specialServiceEndMinutes(service.startTime, service.endTime);
+  const start = timeToMinutes(service.startTime);
+  const includesNextDay = service.lastArrivalTime && service.lastArrivalTime < service.startTime;
+  const minute = includesNextDay ? specialServiceTimeMinutes(service, time) : timeToMinutes(time);
+  return minute >= start && minute < specialServiceEndMinutes(service.startTime, service.endTime);
 }
 
 export function isSpecialServiceArrival(service: ServiceWindow, time: string) {
   if (!service.lastArrivalTime) return time === service.startTime;
-  return isWithinSpecialService(service, time) && time <= service.lastArrivalTime &&
-    (timeToMinutes(time) - timeToMinutes(service.startTime)) % BOOKING_INTERVAL_MINUTES === 0;
+  const start = timeToMinutes(service.startTime);
+  const minute = specialServiceTimeMinutes(service, time);
+  return minute >= start && minute < specialServiceEndMinutes(service.startTime, service.endTime) &&
+    minute <= specialServiceTimeMinutes(service, service.lastArrivalTime) &&
+    (minute - start) % BOOKING_INTERVAL_MINUTES === 0;
 }
 
 export function specialServiceDurationAt(service: ServiceWindow & { durationMinutes?: number }, time: string) {
   return service.lastArrivalTime
-    ? specialServiceEndMinutes(service.startTime, service.endTime) - timeToMinutes(time)
+    ? specialServiceEndMinutes(service.startTime, service.endTime) - specialServiceTimeMinutes(service, time)
     : service.durationMinutes;
 }

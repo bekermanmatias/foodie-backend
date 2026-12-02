@@ -4,7 +4,7 @@ import { randomUUID } from "node:crypto";
 import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { RequestUser } from "../../common/auth/request-user";
-import { BOOKING_INTERVAL_MINUTES, isSpecialServiceArrival, isWithinSpecialService, MINUTES_PER_DAY, specialServiceDurationAt, specialServiceEndMinutes, timeToMinutes } from "../../common/utils/service-clock";
+import { BOOKING_INTERVAL_MINUTES, isSpecialServiceArrival, isWithinSpecialService, MINUTES_PER_DAY, shiftServiceDate, specialServiceDurationAt, specialServiceEndMinutes, specialServiceTimeMinutes, timeToMinutes } from "../../common/utils/service-clock";
 import { AuditService } from "../audit/audit.service";
 import { PrismaService } from "../prisma/prisma.service";
 import type { PreferredFeature } from "../reservations/preferred-features";
@@ -30,6 +30,9 @@ const bookingLogoFileName = /^[0-9a-f-]{36}\.(jpg|png|webp)$/;
 const bookingLogoPrefix = (restaurantId: string) => `/uploads/${BOOKING_LOGO_FOLDER}/${restaurantId}/`;
 
 function serviceDate(date: string) { return new Date(`${date}T00:00:00.000Z`); }
+function arrivalDate(date: string, arrivesNextDay: boolean) {
+  return arrivesNextDay ? shiftServiceDate(serviceDate(date), 1).toISOString().slice(0, 10) : date;
+}
 function weekday(date: string, timezone: string) {
   const day = new Intl.DateTimeFormat("en-US", { timeZone: timezone, weekday: "short" }).format(new Date(`${date}T12:00:00Z`));
   return ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"].indexOf(day);
@@ -58,11 +61,11 @@ export function bookingStartTimes(schedule: Schedule, fallbackDurationMinutes: n
   const fixedSpecialService = schedule.specialServiceId && !schedule.lastArrivalTime;
   const latestStart = fixedSpecialService
     ? Math.min(MINUTES_PER_DAY - 1, specialServiceEndMinutes(schedule.startTime, schedule.endTime) - durationMinutes - turnoverMinutes)
-    : timeToMinutes(schedule.lastArrivalTime || schedule.endTime);
+    : schedule.lastArrivalTime ? specialServiceTimeMinutes(schedule, schedule.lastArrivalTime) : timeToMinutes(schedule.endTime);
   const intervalMin = fixedSpecialService ? schedule.intervalMin : BOOKING_INTERVAL_MINUTES;
   const times: string[] = [];
   for (let minute = timeToMinutes(schedule.startTime); intervalMin > 0 && minute <= latestStart; minute += intervalMin) {
-    times.push(minutesToTime(minute));
+    times.push(minutesToTime(minute % MINUTES_PER_DAY));
   }
   return times;
 }
@@ -75,9 +78,11 @@ function bookingSlots(schedules: Schedule[], fallbackDurationMinutes: number) {
       time,
       durationMinutes: specialServiceDurationAt(schedule, time) || fallbackDurationMinutes,
       turnoverMinutes: schedule.turnoverMinutes || 0,
-      departureTime: schedule.specialServiceId ? schedule.endTime : undefined
+      departureTime: schedule.specialServiceId ? schedule.endTime : undefined,
+      arrivesNextDay: Boolean(schedule.specialServiceId && time < schedule.startTime),
+      cutoffTime: schedule.specialServiceId && time < schedule.startTime ? schedule.startTime : time
     })))
-    .sort((a, b) => a.time.localeCompare(b.time));
+    .sort((a, b) => Number(a.arrivesNextDay) - Number(b.arrivesNextDay) || a.time.localeCompare(b.time));
 }
 
 @Injectable()
@@ -224,7 +229,9 @@ export class OnlineBookingsService {
     const selected = new Date(`${date}T12:00:00Z`);
     if (selected > max || Number.isNaN(selected.getTime())) throw new BadRequestException("Selected date is outside the booking window");
     const localToday = new Intl.DateTimeFormat("en-CA", { timeZone: timezone }).format(now);
-    if (date < localToday) throw new BadRequestException("Selected date is no longer available");
+    const yesterday = shiftServiceDate(serviceDate(localToday), -1).toISOString().slice(0, 10);
+    if (date < yesterday) throw new BadRequestException("Selected date is no longer available");
+    return localToday;
   }
   private async minimumAdvance(restaurantId: string, date: string, time: string, timezone: string, fallback: number) {
     const service = timeToMinutes(time) < 17 * 60 ? "lunch" : "dinner";
@@ -233,12 +240,18 @@ export class OnlineBookingsService {
     const localToday = new Intl.DateTimeFormat("en-CA", { timeZone: timezone }).format(new Date());
     return rule.sameDayOnly && date !== localToday ? fallback : rule.minimumAdvanceMinutes;
   }
-  private meetsAdvance(date: string, time: string, minAdvanceMinutes: number, timezone: string) {
+  private async slotMeetsAdvance(restaurantId: string, date: string, slot: { time: string; cutoffTime: string; arrivesNextDay: boolean }, fallback: number) {
+    const timezone = ARGENTINA_TIMEZONE;
+    const minAdvanceMinutes = await this.minimumAdvance(restaurantId, date, slot.cutoffTime, timezone, fallback);
     const now = new Date();
     const parts = new Intl.DateTimeFormat("en-CA", { timeZone: timezone, year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hourCycle: "h23" }).formatToParts(now);
     const get = (type: string) => parts.find((part) => part.type === type)?.value || "00";
     const today = `${get("year")}-${get("month")}-${get("day")}`;
-    return date !== today || timeToMinutes(time) >= timeToMinutes(`${get("hour")}:${get("minute")}`) + minAdvanceMinutes;
+    const day = arrivalDate(date, slot.arrivesNextDay);
+    if (day < today) return false;
+    if (!slot.arrivesNextDay && day > today) return true;
+    const minutesFromToday = (serviceDate(day).getTime() - serviceDate(today).getTime()) / 60_000;
+    return minutesFromToday + timeToMinutes(slot.time) >= timeToMinutes(`${get("hour")}:${get("minute")}`) + minAdvanceMinutes;
   }
 
   async getOwnerConfig(user: RequestUser) {
@@ -353,12 +366,13 @@ export class OnlineBookingsService {
     this.validateWindow(input.date, settings, ARGENTINA_TIMEZONE);
     const schedules = await this.schedulesFor(restaurant.id, branch.id, input.date, ARGENTINA_TIMEZONE);
     if (!schedules.length) return { date: input.date, partySize: input.partySize, slots: [] };
-    const slots: Array<{ time: string; available: boolean; departureTime?: string }> = [];
-    for (const { time, durationMinutes, turnoverMinutes, departureTime } of bookingSlots(schedules, branch.onlineBookingDurationMinutes)) {
+    const slots: Array<{ time: string; available: boolean; departureTime?: string; arrivesNextDay?: boolean }> = [];
+    for (const slot of bookingSlots(schedules, branch.onlineBookingDurationMinutes)) {
+      const { time, durationMinutes, turnoverMinutes, departureTime, arrivesNextDay } = slot;
       if (!publicBookingTimeAllowed(restaurant, input.date, time)) continue;
-      if (!this.meetsAdvance(input.date, time, await this.minimumAdvance(restaurant.id, input.date, time, ARGENTINA_TIMEZONE, settings.minAdvanceMinutes), ARGENTINA_TIMEZONE)) continue;
+      if (!await this.slotMeetsAdvance(restaurant.id, input.date, slot, settings.minAdvanceMinutes)) continue;
       const available = await this.reservations.findAvailableRoomForRestaurant({ restaurantId: restaurant.id, branchId: branch.id, partySize: input.partySize, serviceDate: input.date, serviceTime: time, preferredFeatures: input.preferredFeatures, durationMinutes, turnoverMinutes });
-      if (available) slots.push({ time, available: true, ...(departureTime ? { departureTime } : {}) });
+      if (available) slots.push({ time, available: true, ...(departureTime ? { departureTime } : {}), ...(arrivesNextDay ? { arrivesNextDay } : {}) });
     }
     return { date: input.date, partySize: input.partySize, slots };
   }
@@ -384,12 +398,12 @@ export class OnlineBookingsService {
     const whatsappOnlySet = new Set(whatsappOnlyExceptions.map((item) => item.serviceDate.toISOString().slice(0, 10)));
     for (const date of dates) {
       try {
-        this.validateWindow(date, settings, ARGENTINA_TIMEZONE);
+        const today = this.validateWindow(date, settings, ARGENTINA_TIMEZONE);
         if (branch.isEnabled && branch.publicBookingEnabled && whatsappOnlySet.has(date)) {
-          whatsappOnlyDates.push(date);
+          if (date >= today) whatsappOnlyDates.push(date);
           continue;
         }
-        if (date === notice?.date && branch.isEnabled && branch.publicBookingEnabled) contactDates.push(date);
+        if (date >= today && date === notice?.date && branch.isEnabled && branch.publicBookingEnabled) contactDates.push(date);
         const schedules = await this.schedulesFor(restaurant.id, branch.id, date, ARGENTINA_TIMEZONE);
         const bookable = await this.branchHasBookableSlot({ restaurant, restaurantId: restaurant.id, branchId: branch.id, fallbackDurationMinutes: branch.onlineBookingDurationMinutes, date, partySize: input.partySize, schedules, settings });
         if (bookable) availableDates.push(date);
@@ -401,9 +415,10 @@ export class OnlineBookingsService {
   // A date is only offered when at least one slot can actually seat the party,
   // using the same single-table/combination resolution as the availability endpoint.
   private async branchHasBookableSlot(input: { restaurant: { slug?: string; name?: string }; restaurantId: string; branchId: string; fallbackDurationMinutes: number; date: string; partySize: number; schedules: Schedule[]; settings: { minAdvanceMinutes: number } }) {
-    for (const { time, durationMinutes, turnoverMinutes } of bookingSlots(input.schedules, input.fallbackDurationMinutes)) {
+    for (const slot of bookingSlots(input.schedules, input.fallbackDurationMinutes)) {
+      const { time, durationMinutes, turnoverMinutes } = slot;
       if (!publicBookingTimeAllowed(input.restaurant, input.date, time)) continue;
-      if (!this.meetsAdvance(input.date, time, await this.minimumAdvance(input.restaurantId, input.date, time, ARGENTINA_TIMEZONE, input.settings.minAdvanceMinutes), ARGENTINA_TIMEZONE)) continue;
+      if (!await this.slotMeetsAdvance(input.restaurantId, input.date, slot, input.settings.minAdvanceMinutes)) continue;
       const available = await this.reservations.findAvailableRoomForRestaurant({ restaurantId: input.restaurantId, branchId: input.branchId, partySize: input.partySize, serviceDate: input.date, serviceTime: time, durationMinutes, turnoverMinutes });
       if (available) return true;
     }
@@ -420,13 +435,13 @@ export class OnlineBookingsService {
     const schedules = await this.schedulesFor(restaurant.id, branch.id, input.date, ARGENTINA_TIMEZONE);
     const slot = bookingSlots(schedules, branch.onlineBookingDurationMinutes).find(({ time }) => time === input.time);
     if (!slot || !publicBookingTimeAllowed(restaurant, input.date, input.time)) throw new ConflictException({ code: "SLOT_UNAVAILABLE", message: "This time is no longer available" });
-    if (!this.meetsAdvance(input.date, input.time, await this.minimumAdvance(restaurant.id, input.date, input.time, ARGENTINA_TIMEZONE, settings.minAdvanceMinutes), ARGENTINA_TIMEZONE)) throw new ConflictException({ code: "SLOT_UNAVAILABLE", message: "This time is no longer available" });
+    if (!await this.slotMeetsAdvance(restaurant.id, input.date, slot, settings.minAdvanceMinutes)) throw new ConflictException({ code: "SLOT_UNAVAILABLE", message: "This time is no longer available" });
     const { durationMinutes, turnoverMinutes } = slot;
     const available = await this.reservations.findAvailableRoomForRestaurant({ restaurantId: restaurant.id, branchId: branch.id, partySize: input.partySize, serviceDate: input.date, serviceTime: input.time, preferredFeatures: input.preferredFeatures, durationMinutes, turnoverMinutes });
     if (!available) throw new ConflictException({ code: "SLOT_UNAVAILABLE", message: "This time is no longer available" });
     try {
       const reservation = await this.reservations.createReservationForRestaurant(restaurant.id, { branchId: branch.id, roomId: available.roomId, fullName: input.fullName, phone: input.phone, partySize: input.partySize, serviceDate: input.date, serviceTime: input.time, preferredFeatures: input.preferredFeatures, notes: input.notes, durationMinutes, turnoverMinutes }, { source: "public_web" });
-      return { status: reservation.status, deposit: reservation.deposit ? { requiredAmount: reservation.deposit.requiredAmount, dueAt: reservation.deposit.dueAt, instructions: reservation.deposit.ruleSnapshot } : null, code: reservation.code, date: input.date, time: reservation.serviceTime, partySize: reservation.partySize, branch: branch.name, restaurant: restaurant.name };
+      return { status: reservation.status, deposit: reservation.deposit ? { requiredAmount: reservation.deposit.requiredAmount, dueAt: reservation.deposit.dueAt, instructions: reservation.deposit.ruleSnapshot } : null, code: reservation.code, date: arrivalDate(input.date, slot.arrivesNextDay), time: reservation.serviceTime, partySize: reservation.partySize, branch: branch.name, restaurant: restaurant.name };
     } catch (error) {
       if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2002") throw new ConflictException({ code: "SLOT_UNAVAILABLE", message: "This time is no longer available" });
       throw error;

@@ -4,7 +4,7 @@ import { BadRequestException, ConflictException, ForbiddenException, NotFoundExc
 import { PrismaService } from "../prisma/prisma.service";
 import type { RequestUser } from "../../common/auth/request-user";
 import { createReservationCode, normalizeReservationCode } from "../../common/utils/code";
-import { isSpecialServiceArrival, isWithinSpecialService, MINUTES_PER_DAY, specialServiceDurationAt, specialServiceEndMinutes } from "../../common/utils/service-clock";
+import { isSpecialServiceArrival, isWithinSpecialService, MINUTES_PER_DAY, reservationStartMinutes, shiftServiceDate, specialServiceDurationAt, specialServiceEndMinutes, specialServiceTimeMinutes } from "../../common/utils/service-clock";
 import { RealtimeService } from "../realtime/realtime.service";
 import { AuditService } from "../audit/audit.service";
 import { Prisma, ReservationSource, ReservationStatus } from "@prisma/client";
@@ -147,7 +147,7 @@ export class ReservationsService {
         specialService: true,
         deposit: { select: { id: true, requiredAmount: true, paidAmount: true, currency: true, status: true } }
       },
-      orderBy: [{ serviceTime: "asc" }, { createdAt: "desc" }]
+      orderBy: [{ arrivesNextDay: "asc" }, { serviceTime: "asc" }, { createdAt: "desc" }]
     });
   }
 
@@ -190,6 +190,7 @@ export class ReservationsService {
         partySize: true,
         status: true,
         serviceTime: true,
+        arrivesNextDay: true,
         preferredZone: true,
         notes: true,
         room: { select: { id: true, name: true } },
@@ -197,7 +198,7 @@ export class ReservationsService {
         eventRoomAssignments: { include: { room: { select: { id: true, name: true } } } },
         specialService: { select: { id: true, label: true } }
       },
-      orderBy: [{ serviceTime: "asc" }, { createdAt: "asc" }]
+      orderBy: [{ arrivesNextDay: "asc" }, { serviceTime: "asc" }, { createdAt: "asc" }]
     });
 
     return {
@@ -413,6 +414,7 @@ export class ReservationsService {
           specialServiceId: specialService?.id || null,
           serviceDate,
           serviceTime,
+          arrivesNextDay: specialService?.arrivesNextDay ?? false,
           notes: input.notes,
           source: "admin",
           durationMinutes: specialService?.durationMinutes || 180,
@@ -632,6 +634,7 @@ export class ReservationsService {
           partySize: nextPartySize,
           serviceDate: nextServiceDate,
           serviceTime: nextServiceTime,
+          arrivesNextDay: specialService?.arrivesNextDay ?? false,
           turn: nextTurn,
           specialServiceId: specialService?.id || null,
           durationMinutes: specialService?.durationMinutes || reservation.durationMinutes,
@@ -694,19 +697,20 @@ export class ReservationsService {
     await this.assertRoomIsBookable(restaurantId, input.roomId, serviceDate, turn, this.prisma, specialService?.id, undefined, input.allowEventRoomConflict);
     const durationMinutes = specialService?.durationMinutes || input.durationMinutes || 180;
     const turnoverMinutes = specialService?.turnoverMinutes || 0;
+    const arrivesNextDay = specialService?.arrivesNextDay ?? false;
 
     const preferredFeatures = input.preferredFeatures || [];
     const requestedAssignment = input.tableIds?.length
       ? await (input.manualTableSelection ? this.findManualRequestedAssignment(this.prisma, {
           restaurantId, roomId: input.roomId, serviceDate, turn, partySize: input.partySize,
-          preferredZone: input.preferredZone, preferredFeatures, serviceTime, durationMinutes, turnoverMinutes
+          preferredZone: input.preferredZone, preferredFeatures, serviceTime, arrivesNextDay, durationMinutes, turnoverMinutes
         }, input.tableIds) : this.findRequestedAssignment(this.prisma, {
           restaurantId, roomId: input.roomId, serviceDate, turn, partySize: input.partySize,
-          preferredZone: input.preferredZone, preferredFeatures, serviceTime, durationMinutes, turnoverMinutes
+          preferredZone: input.preferredZone, preferredFeatures, serviceTime, arrivesNextDay, durationMinutes, turnoverMinutes
         }, input.tableIds))
       : await this.assignTables(this.prisma, {
           restaurantId, roomId: input.roomId, serviceDate, turn, partySize: input.partySize,
-          preferredZone: input.preferredZone, preferredFeatures, serviceTime, durationMinutes, turnoverMinutes
+          preferredZone: input.preferredZone, preferredFeatures, serviceTime, arrivesNextDay, durationMinutes, turnoverMinutes
         });
 
     if (!requestedAssignment) {
@@ -718,7 +722,7 @@ export class ReservationsService {
             turn,
             partySize: input.partySize,
             preferredZone: input.preferredZone
-            , serviceTime, durationMinutes, turnoverMinutes
+            , serviceTime, arrivesNextDay, durationMinutes, turnoverMinutes
           })
         : null;
       if (input.tableIds?.length) {
@@ -743,14 +747,14 @@ export class ReservationsService {
       const assignment = input.tableIds?.length
         ? await (input.manualTableSelection ? this.findManualRequestedAssignment(tx, {
             restaurantId, roomId: input.roomId, serviceDate, turn, partySize: input.partySize,
-            preferredZone: input.preferredZone, preferredFeatures, serviceTime, durationMinutes, turnoverMinutes
+            preferredZone: input.preferredZone, preferredFeatures, serviceTime, arrivesNextDay, durationMinutes, turnoverMinutes
           }, input.tableIds) : this.findRequestedAssignment(tx, {
             restaurantId, roomId: input.roomId, serviceDate, turn, partySize: input.partySize,
-            preferredZone: input.preferredZone, preferredFeatures, serviceTime, durationMinutes, turnoverMinutes
+            preferredZone: input.preferredZone, preferredFeatures, serviceTime, arrivesNextDay, durationMinutes, turnoverMinutes
           }, input.tableIds))
         : await this.assignTables(tx, {
             restaurantId, roomId: input.roomId, serviceDate, turn, partySize: input.partySize,
-          preferredZone: input.preferredZone, preferredFeatures, serviceTime, durationMinutes, turnoverMinutes
+          preferredZone: input.preferredZone, preferredFeatures, serviceTime, arrivesNextDay, durationMinutes, turnoverMinutes
           });
       if (!assignment) {
         if (input.tableIds?.length) {
@@ -765,6 +769,7 @@ export class ReservationsService {
               partySize: input.partySize,
               preferredZone: input.preferredZone,
               serviceTime,
+              arrivesNextDay,
               durationMinutes,
               turnoverMinutes
             })
@@ -806,6 +811,7 @@ export class ReservationsService {
           specialServiceId: specialService?.id || null,
           serviceDate,
           serviceTime,
+          arrivesNextDay: specialService?.arrivesNextDay ?? false,
           preferredZone: input.preferredZone,
           notes: input.notes,
           source: options?.source || "admin",
@@ -893,12 +899,12 @@ export class ReservationsService {
 
   private async resolveSpecialService(restaurantId: string, branchId: string, serviceDate: Date, serviceTime: string, client: PrismaService | Prisma.TransactionClient = this.prisma) {
     const services = await client.specialService.findMany({ where: { restaurantId, branchId, serviceDate }, orderBy: { position: "asc" } });
-    const start = this.timeToMinutes(serviceTime);
     for (const item of services) {
       if (!isSpecialServiceArrival(item, serviceTime)) continue;
+      const start = specialServiceTimeMinutes(item, serviceTime);
       const durationMinutes = specialServiceDurationAt(item, serviceTime) ?? item.durationMinutes;
       if (start + durationMinutes + item.turnoverMinutes <= specialServiceEndMinutes(item.startTime, item.endTime)) {
-        return { ...item, durationMinutes };
+        return { ...item, durationMinutes, arrivesNextDay: start >= MINUTES_PER_DAY };
       }
     }
     if (services.some((item) => this.deriveTurnFromServiceTime(item.startTime) === this.deriveTurnFromServiceTime(serviceTime) || isWithinSpecialService(item, serviceTime))) {
@@ -946,7 +952,7 @@ export class ReservationsService {
     if (!room) throw new NotFoundException("Room not found");
     const options = await this.listAvailableAssignments(this.prisma, {
       restaurantId, roomId: input.roomId, serviceDate, turn, partySize: input.partySize,
-      preferredZone: input.preferredZone, serviceTime: input.serviceTime, durationMinutes: specialService?.durationMinutes || 180, turnoverMinutes: specialService?.turnoverMinutes || 0
+      preferredZone: input.preferredZone, serviceTime: input.serviceTime, arrivesNextDay: specialService?.arrivesNextDay, durationMinutes: specialService?.durationMinutes || 180, turnoverMinutes: specialService?.turnoverMinutes || 0
     });
     return options.map((option) => ({ ...option, combination: option.tableIds.length > 1 }));
   }
@@ -970,7 +976,7 @@ export class ReservationsService {
     if (!room) throw new NotFoundException("Room not found");
     const tables = await this.listAvailableTables(this.prisma, {
       restaurantId, roomId: input.roomId, serviceDate, turn, partySize: 1,
-      preferredZone: input.preferredZone, serviceTime, durationMinutes: specialService?.durationMinutes || 180, turnoverMinutes: specialService?.turnoverMinutes || 0, requireFreeState: true
+      preferredZone: input.preferredZone, serviceTime, arrivesNextDay: specialService?.arrivesNextDay, durationMinutes: specialService?.durationMinutes || 180, turnoverMinutes: specialService?.turnoverMinutes || 0, requireFreeState: true
     });
     return tables
       .sort((left, right) => left.label.localeCompare(right.label, "es", { numeric: true }))
@@ -981,7 +987,7 @@ export class ReservationsService {
     client: PrismaService | Prisma.TransactionClient,
     input: {
       restaurantId: string; roomId: string; serviceDate: Date; turn: "mediodia" | "noche"; partySize: number;
-      preferredZone?: string; preferredFeatures?: PreferredFeature[]; excludeReservationId?: string; serviceTime?: string; durationMinutes?: number; turnoverMinutes?: number;
+      preferredZone?: string; preferredFeatures?: PreferredFeature[]; excludeReservationId?: string; serviceTime?: string; arrivesNextDay?: boolean; durationMinutes?: number; turnoverMinutes?: number;
     },
     tableIds: string[]
   ) {
@@ -995,7 +1001,7 @@ export class ReservationsService {
     client: PrismaService | Prisma.TransactionClient,
     input: {
       restaurantId: string; roomId: string; serviceDate: Date; turn: "mediodia" | "noche"; partySize: number;
-      preferredZone?: string; preferredFeatures?: PreferredFeature[]; excludeReservationId?: string; serviceTime?: string; durationMinutes?: number; turnoverMinutes?: number;
+      preferredZone?: string; preferredFeatures?: PreferredFeature[]; excludeReservationId?: string; serviceTime?: string; arrivesNextDay?: boolean; durationMinutes?: number; turnoverMinutes?: number;
     },
     tableIds: string[]
   ) {
@@ -1012,11 +1018,6 @@ export class ReservationsService {
       seats,
       features: getSharedTableFeatures(tables as NonNullable<(typeof tables)[number]>[])
     };
-  }
-
-  private timeToMinutes(serviceTime: string) {
-    const [hours, minutes] = serviceTime.split(":").map(Number);
-    return hours * 60 + minutes;
   }
 
   async findAvailableRoomForRestaurant(input: {
@@ -1055,7 +1056,7 @@ export class ReservationsService {
         turn,
         partySize: input.partySize,
         preferredFeatures: input.preferredFeatures || []
-        , serviceTime, durationMinutes: specialService?.durationMinutes || input.durationMinutes || 180, turnoverMinutes: specialService?.turnoverMinutes || input.turnoverMinutes || 0
+        , serviceTime, arrivesNextDay: specialService?.arrivesNextDay, durationMinutes: specialService?.durationMinutes || input.durationMinutes || 180, turnoverMinutes: specialService?.turnoverMinutes || input.turnoverMinutes || 0
       });
       if (assignment) return { roomId: room.id, serviceTime, turn };
     }
@@ -1078,9 +1079,15 @@ export class ReservationsService {
         const assigned = new Set(reservation.tables.map((item) => item.tableId));
         if (available.filter((table) => assigned.has(table.id)).reduce((sum, table) => sum + this.tableCapacity(table), 0) < reservation.partySize) throw new ConflictException("Las mesas asignadas ya no tienen capacidad suficiente");
       } else {
-        const others = await tx.reservation.findMany({ where: { restaurantId, id: { not: reservationId }, serviceDate: reservation.serviceDate, status: { in: ["pending", "confirmed", "seated"] }, OR: [{ roomId }, { eventRoomAssignments: { some: { roomId } } }] }, include: { eventRoomAssignments: true } });
-        const start = this.timeToMinutes(reservation.serviceTime); const end = start + reservation.durationMinutes + reservation.turnoverMinutes;
-        const overlapping = others.filter((other) => { const time = this.timeToMinutes(other.serviceTime); return time < end && start < time + other.durationMinutes + other.turnoverMinutes; });
+        const start = reservationStartMinutes(reservation.serviceTime, reservation.arrivesNextDay);
+        const end = start + reservation.durationMinutes + reservation.turnoverMinutes;
+        const serviceDates = { gte: shiftServiceDate(reservation.serviceDate, -1), lte: shiftServiceDate(reservation.serviceDate, end > MINUTES_PER_DAY ? 1 : 0) };
+        const others = await tx.reservation.findMany({ where: { restaurantId, id: { not: reservationId }, serviceDate: serviceDates, status: { in: ["pending", "confirmed", "seated"] }, OR: [{ roomId }, { eventRoomAssignments: { some: { roomId } } }] }, include: { eventRoomAssignments: true } });
+        const overlapping = others.filter((other) => {
+          const minutesFromServiceDay = (other.serviceDate.getTime() - reservation.serviceDate.getTime()) / 60_000;
+          const time = minutesFromServiceDay + reservationStartMinutes(other.serviceTime, other.arrivesNextDay);
+          return time < end && start < time + other.durationMinutes + other.turnoverMinutes;
+        });
         const assignment = reservation.eventRoomAssignments.find((item) => item.roomId === roomId)!;
         const covers = overlapping.reduce((sum, other) => sum + (other.eventRoomAssignments.find((item) => item.roomId === roomId)?.allocatedCovers ?? other.partySize), 0);
         if ((assignment.usage === "full" && overlapping.length) || overlapping.some((other) => other.eventRoomAssignments.some((item) => item.roomId === roomId && item.usage === "full")) || covers + assignment.allocatedCovers > room.tables.reduce((sum, table) => sum + this.tableCapacity(table), 0)) throw new ConflictException("El salón no tiene cupo disponible para confirmar el evento");
@@ -1209,6 +1216,7 @@ export class ReservationsService {
       turn: reservation.turn,
       partySize: reservation.partySize,
       serviceTime: reservation.serviceTime,
+      arrivesNextDay: reservation.arrivesNextDay,
       durationMinutes: reservation.durationMinutes,
       turnoverMinutes: reservation.turnoverMinutes,
       excludeReservationId: reservation.id
@@ -1242,6 +1250,7 @@ export class ReservationsService {
       serviceDate: serviceDate,
       turn: turn,
       serviceTime: serviceTime,
+      arrivesNextDay: specialService?.arrivesNextDay,
       durationMinutes: specialService?.durationMinutes || reservation.durationMinutes,
       turnoverMinutes: specialService?.turnoverMinutes ?? reservation.turnoverMinutes,
       partySize: draft.partySize || reservation.partySize,
@@ -1285,6 +1294,7 @@ export class ReservationsService {
         turn: current.turn,
         partySize: current.partySize,
         serviceTime: current.serviceTime,
+        arrivesNextDay: current.arrivesNextDay,
         durationMinutes: current.durationMinutes,
         turnoverMinutes: current.turnoverMinutes,
         excludeReservationId: current.id
@@ -1500,6 +1510,7 @@ export class ReservationsService {
       preferredZone: input.preferredZone,
       preferredFeatures,
       serviceTime,
+      arrivesNextDay: specialService?.arrivesNextDay,
       durationMinutes: specialService?.durationMinutes || 180,
       turnoverMinutes: specialService?.turnoverMinutes || 0
     });
@@ -1513,6 +1524,7 @@ export class ReservationsService {
           partySize: input.partySize,
           preferredZone: input.preferredZone,
           serviceTime,
+          arrivesNextDay: specialService?.arrivesNextDay,
           durationMinutes: specialService?.durationMinutes || 180,
           turnoverMinutes: specialService?.turnoverMinutes || 0
         });
@@ -1693,7 +1705,7 @@ export class ReservationsService {
         restaurantId, roomId: nextRoomId, serviceDate: nextServiceDate, turn: nextTurn,
         partySize: nextPartySize,
         preferredZone: input.tableIds || input.preferredZone === null ? undefined : input.preferredZone || reservation.preferredZone || undefined,
-        serviceTime: nextServiceTime, durationMinutes: nextDurationMinutes,
+        serviceTime: nextServiceTime, arrivesNextDay: specialService?.arrivesNextDay, durationMinutes: nextDurationMinutes,
         turnoverMinutes: nextTurnoverMinutes, excludeReservationId: reservation.id
       };
       const assignment = input.tableIds
@@ -1755,6 +1767,7 @@ export class ReservationsService {
           partySize: nextPartySize,
           serviceDate: nextServiceDate,
           serviceTime: nextServiceTime,
+          arrivesNextDay: specialService?.arrivesNextDay ?? false,
           turn: nextTurn,
           specialServiceId: specialService?.id || null,
           durationMinutes: nextDurationMinutes,
@@ -1874,6 +1887,7 @@ export class ReservationsService {
       preferredFeatures?: PreferredFeature[];
       excludeReservationId?: string;
       serviceTime?: string;
+      arrivesNextDay?: boolean;
       durationMinutes?: number;
       turnoverMinutes?: number;
       requireFreeState?: boolean;
@@ -1889,26 +1903,26 @@ export class ReservationsService {
       }
     });
 
-    const requestedStart = this.timeToMinutes(input.serviceTime || "20:00");
+    const requestedStart = reservationStartMinutes(input.serviceTime || "20:00", input.arrivesNextDay);
     const requestedEnd = requestedStart + (input.durationMinutes || 180) + (input.turnoverMinutes || 0);
     const dayStart = input.serviceDate.getTime();
-    const dayLength = MINUTES_PER_DAY * 60_000;
+    const serviceDates = {
+      gte: shiftServiceDate(input.serviceDate, -1),
+      lte: shiftServiceDate(input.serviceDate, requestedEnd > MINUTES_PER_DAY ? 1 : 0)
+    };
     const reservations = await client.reservation.findMany({
       where: {
         restaurantId: input.restaurantId,
         roomId: input.roomId,
-        serviceDate: {
-          gte: new Date(dayStart - dayLength),
-          lte: new Date(dayStart + (requestedEnd > MINUTES_PER_DAY ? dayLength : 0))
-        },
+        serviceDate: serviceDates,
         status: { notIn: ["cancelled", "completed", "no_show"] },
         ...(input.excludeReservationId ? { NOT: { id: input.excludeReservationId } } : {})
       },
-      select: { serviceDate: true, serviceTime: true, durationMinutes: true, turnoverMinutes: true, tables: { select: { tableId: true } } }
+      select: { serviceDate: true, serviceTime: true, arrivesNextDay: true, durationMinutes: true, turnoverMinutes: true, tables: { select: { tableId: true } } }
     });
     const takenIds = new Set(reservations.flatMap((reservation) => {
       const minutesFromDayStart = (reservation.serviceDate.getTime() - dayStart) / 60_000;
-      const start = minutesFromDayStart + this.timeToMinutes(reservation.serviceTime);
+      const start = minutesFromDayStart + reservationStartMinutes(reservation.serviceTime, reservation.arrivesNextDay);
       const overlaps = requestedStart < start + reservation.durationMinutes + reservation.turnoverMinutes && start < requestedEnd;
       return overlaps ? reservation.tables.map((item) => item.tableId) : [];
     }));
@@ -1924,25 +1938,26 @@ export class ReservationsService {
     });
     blockedIds.forEach((item) => takenIds.add(item.tableId));
 
-    const partialEvents = await client.reservationRoomAssignment.findMany({
+    const roomEvents = await client.reservationRoomAssignment.findMany({
       where: {
         roomId: input.roomId,
-        usage: "partial",
         reservation: {
           restaurantId: input.restaurantId,
-          serviceDate: input.serviceDate,
-          turn: input.turn,
+          serviceDate: serviceDates,
           status: { in: ["pending", "confirmed", "seated"] },
           ...(input.excludeReservationId ? { id: { not: input.excludeReservationId } } : {})
         }
       },
-      select: { allocatedCovers: true, reservation: { select: { serviceTime: true, durationMinutes: true, turnoverMinutes: true } } }
+      select: { usage: true, allocatedCovers: true, reservation: { select: { serviceDate: true, serviceTime: true, arrivesNextDay: true, durationMinutes: true, turnoverMinutes: true } } }
     });
-    const eventCovers = partialEvents.reduce((total, assignment) => {
-      const start = this.timeToMinutes(assignment.reservation.serviceTime);
-      const end = start + assignment.reservation.durationMinutes + assignment.reservation.turnoverMinutes;
-      return total + (requestedStart < end && start < requestedEnd ? assignment.allocatedCovers : 0);
-    }, 0);
+    const overlappingEvents = roomEvents.filter(({ reservation }) => {
+      const minutesFromDayStart = (reservation.serviceDate.getTime() - dayStart) / 60_000;
+      const start = minutesFromDayStart + reservationStartMinutes(reservation.serviceTime, reservation.arrivesNextDay);
+      const end = start + reservation.durationMinutes + reservation.turnoverMinutes;
+      return requestedStart < end && start < requestedEnd;
+    });
+    if (overlappingEvents.some((event) => event.usage === "full")) return [];
+    const eventCovers = overlappingEvents.reduce((total, assignment) => total + assignment.allocatedCovers, 0);
     if (eventCovers) {
       const capacityTables = input.preferredZone
         ? await client.table.findMany({ where: { restaurantId: input.restaurantId, roomId: input.roomId, isActive: true, isReservable: true } })
@@ -2008,6 +2023,7 @@ export class ReservationsService {
       preferredFeatures?: PreferredFeature[];
       excludeReservationId?: string;
       serviceTime?: string;
+      arrivesNextDay?: boolean;
       durationMinutes?: number;
       turnoverMinutes?: number;
     }
@@ -2069,6 +2085,7 @@ export class ReservationsService {
       preferredFeatures?: PreferredFeature[];
       excludeReservationId?: string;
       serviceTime?: string;
+      arrivesNextDay?: boolean;
       durationMinutes?: number;
       turnoverMinutes?: number;
     }
