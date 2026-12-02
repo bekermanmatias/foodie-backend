@@ -4,7 +4,7 @@ import { BadRequestException, ConflictException, ForbiddenException, NotFoundExc
 import { PrismaService } from "../prisma/prisma.service";
 import type { RequestUser } from "../../common/auth/request-user";
 import { createReservationCode, normalizeReservationCode } from "../../common/utils/code";
-import { MINUTES_PER_DAY, specialServiceEndMinutes } from "../../common/utils/service-clock";
+import { isSpecialServiceArrival, isWithinSpecialService, MINUTES_PER_DAY, specialServiceDurationAt, specialServiceEndMinutes } from "../../common/utils/service-clock";
 import { RealtimeService } from "../realtime/realtime.service";
 import { AuditService } from "../audit/audit.service";
 import { Prisma, ReservationSource, ReservationStatus } from "@prisma/client";
@@ -337,8 +337,8 @@ export class ReservationsService {
     const serviceDate = new Date(input.serviceDate);
     if (Number.isNaN(serviceDate.getTime())) throw new BadRequestException("Invalid service date");
     const serviceTime = this.normalizeServiceTime(input.serviceTime);
-    const turn = this.deriveTurnFromServiceTime(serviceTime);
     const specialService = await this.resolveSpecialService(restaurantId, input.branchId, serviceDate, serviceTime);
+    const turn = this.deriveTurnFromServiceTime(specialService?.startTime ?? serviceTime);
     if (!specialService) await this.validateBookingException(restaurantId, input.branchId, serviceDate, serviceTime);
 
     const selectedRooms = await this.prisma.room.findMany({
@@ -549,10 +549,10 @@ export class ReservationsService {
     const nextServiceDate = input.serviceDate ? new Date(input.serviceDate) : reservation.serviceDate;
     if (Number.isNaN(nextServiceDate.getTime())) throw new BadRequestException("Invalid service date");
     const nextServiceTime = this.normalizeServiceTime(input.serviceTime ?? reservation.serviceTime, reservation.turn);
-    const nextTurn = this.deriveTurnFromServiceTime(nextServiceTime);
     const nextBranchId = reservation.branchId;
 
     const specialService = await this.resolveSpecialService(restaurantId, nextBranchId, nextServiceDate, nextServiceTime);
+    const nextTurn = this.deriveTurnFromServiceTime(specialService?.startTime ?? nextServiceTime);
     if (!specialService) await this.validateBookingException(restaurantId, nextBranchId, nextServiceDate, nextServiceTime);
 
     const sourceAssignments = input.rooms?.length
@@ -688,8 +688,8 @@ export class ReservationsService {
       throw new BadRequestException("Invalid service date");
     }
     const serviceTime = this.normalizeServiceTime(input.serviceTime, input.turn);
-    const turn = this.deriveTurnFromServiceTime(serviceTime);
     const specialService = await this.resolveSpecialService(restaurantId, input.branchId, serviceDate, serviceTime);
+    const turn = this.deriveTurnFromServiceTime(specialService?.startTime ?? serviceTime);
     if (!specialService) await this.validateBookingException(restaurantId, input.branchId, serviceDate, serviceTime);
     await this.assertRoomIsBookable(restaurantId, input.roomId, serviceDate, turn, this.prisma, specialService?.id, undefined, input.allowEventRoomConflict);
     const durationMinutes = specialService?.durationMinutes || input.durationMinutes || 180;
@@ -893,17 +893,18 @@ export class ReservationsService {
 
   private async resolveSpecialService(restaurantId: string, branchId: string, serviceDate: Date, serviceTime: string, client: PrismaService | Prisma.TransactionClient = this.prisma) {
     const services = await client.specialService.findMany({ where: { restaurantId, branchId, serviceDate }, orderBy: { position: "asc" } });
-    if (!services.length) return null;
     const start = this.timeToMinutes(serviceTime);
-    const service = services.find((item) => {
-      const windowStart = this.timeToMinutes(item.startTime);
-      const windowEnd = specialServiceEndMinutes(item.startTime, item.endTime);
-      return start === windowStart && start + item.durationMinutes + item.turnoverMinutes <= windowEnd;
-    });
-    if (!service && services.some((item) => this.deriveTurnFromServiceTime(item.startTime) === this.deriveTurnFromServiceTime(serviceTime) || (serviceTime >= item.startTime && start < specialServiceEndMinutes(item.startTime, item.endTime)))) {
+    for (const item of services) {
+      if (!isSpecialServiceArrival(item, serviceTime)) continue;
+      const durationMinutes = specialServiceDurationAt(item, serviceTime) ?? item.durationMinutes;
+      if (start + durationMinutes + item.turnoverMinutes <= specialServiceEndMinutes(item.startTime, item.endTime)) {
+        return { ...item, durationMinutes };
+      }
+    }
+    if (services.some((item) => this.deriveTurnFromServiceTime(item.startTime) === this.deriveTurnFromServiceTime(serviceTime) || isWithinSpecialService(item, serviceTime))) {
       throw new ConflictException("El horario no pertenece a una franja especial disponible o invade el tiempo de recambio.");
     }
-    return service || null;
+    return null;
   }
 
   private normalizeReservationCode(code: string) {
@@ -937,8 +938,8 @@ export class ReservationsService {
     const restaurantId = this.restaurantScope(user);
     const serviceDate = new Date(input.serviceDate);
     if (Number.isNaN(serviceDate.getTime())) throw new BadRequestException("Invalid service date");
-    const turn = this.deriveTurnFromServiceTime(input.serviceTime);
     const specialService = await this.resolveSpecialService(restaurantId, input.branchId, serviceDate, input.serviceTime);
+    const turn = this.deriveTurnFromServiceTime(specialService?.startTime ?? input.serviceTime);
     if (!specialService) await this.validateBookingException(restaurantId, input.branchId, serviceDate, input.serviceTime);
     await this.assertRoomIsBookable(restaurantId, input.roomId, serviceDate, turn, this.prisma, specialService?.id);
     const room = await this.prisma.room.findFirst({ where: { id: input.roomId, restaurantId, branchId: input.branchId, isActive: true } });
@@ -961,8 +962,8 @@ export class ReservationsService {
     const serviceDate = new Date(input.serviceDate);
     if (Number.isNaN(serviceDate.getTime())) throw new BadRequestException("Invalid service date");
     const serviceTime = this.normalizeServiceTime(input.serviceTime);
-    const turn = this.deriveTurnFromServiceTime(serviceTime);
     const specialService = await this.resolveSpecialService(restaurantId, input.branchId, serviceDate, serviceTime);
+    const turn = this.deriveTurnFromServiceTime(specialService?.startTime ?? serviceTime);
     if (!specialService) await this.validateBookingException(restaurantId, input.branchId, serviceDate, serviceTime);
     await this.assertRoomIsBookable(restaurantId, input.roomId, serviceDate, turn, this.prisma, specialService?.id);
     const room = await this.prisma.room.findFirst({ where: { id: input.roomId, restaurantId, branchId: input.branchId, isActive: true } });
@@ -1031,8 +1032,8 @@ export class ReservationsService {
     const serviceDate = new Date(input.serviceDate);
     if (Number.isNaN(serviceDate.getTime())) throw new BadRequestException("Invalid service date");
     const serviceTime = this.normalizeServiceTime(input.serviceTime);
-    const turn = this.deriveTurnFromServiceTime(serviceTime);
     const specialService = await this.resolveSpecialService(input.restaurantId, input.branchId, serviceDate, serviceTime);
+    const turn = this.deriveTurnFromServiceTime(specialService?.startTime ?? serviceTime);
     const [pointBlocks, recurringBlocks] = await Promise.all([
       this.prisma.roomBookingBlock.findMany({ where: { restaurantId: input.restaurantId, branchId: input.branchId, serviceDate, turn }, select: { roomId: true } }),
       this.prisma.roomBookingRule.findMany({
@@ -1227,8 +1228,8 @@ export class ReservationsService {
     const serviceDate = draft.serviceDate ? new Date(draft.serviceDate) : reservation.serviceDate;
     if (Number.isNaN(serviceDate.getTime())) throw new BadRequestException("Invalid service date");
     const serviceTime = this.normalizeServiceTime(draft.serviceTime || reservation.serviceTime);
-    const turn = this.deriveTurnFromServiceTime(serviceTime);
     const specialService = await this.resolveSpecialService(restaurantId, reservation.branchId, serviceDate, serviceTime);
+    const turn = this.deriveTurnFromServiceTime(specialService?.startTime ?? serviceTime);
     const roomBlocked = await this.isRoomBlocked(restaurantId, room.id, serviceDate, turn);
     const assignedToEvent = await this.isRoomAssignedToFullEvent(restaurantId, room.id, serviceDate, turn, specialService?.id, this.prisma, reservation.id);
     const roomUnavailableReason = roomBlocked
@@ -1474,8 +1475,8 @@ export class ReservationsService {
     }
     if (!input.serviceTime && await this.prisma.specialService.count({ where: { restaurantId: input.restaurantId, branchId: input.branchId, serviceDate } })) throw new BadRequestException("Las fechas con servicios especiales requieren un horario exacto.");
     const serviceTime = this.normalizeServiceTime(input.serviceTime, input.turn);
-    const turn = this.deriveTurnFromServiceTime(serviceTime);
     const specialService = await this.resolveSpecialService(input.restaurantId, input.branchId, serviceDate, serviceTime);
+    const turn = this.deriveTurnFromServiceTime(specialService?.startTime ?? serviceTime);
     if (!specialService) await this.validateBookingException(input.restaurantId, input.branchId, serviceDate, serviceTime);
     if (
       await this.isRoomBlocked(input.restaurantId, input.roomId, serviceDate, turn) ||
@@ -1660,12 +1661,12 @@ export class ReservationsService {
     const nextPartySize = input.partySize || reservation.partySize;
     const nextServiceDate = input.serviceDate ? new Date(input.serviceDate) : reservation.serviceDate;
     const nextServiceTime = this.normalizeServiceTime(input.serviceTime ?? reservation.serviceTime, input.turn || reservation.turn);
-    const nextTurn = this.deriveTurnFromServiceTime(nextServiceTime);
 
     if (Number.isNaN(nextServiceDate.getTime())) {
       throw new BadRequestException("Invalid service date");
     }
     const specialService = await this.resolveSpecialService(restaurantId, nextBranchId, nextServiceDate, nextServiceTime);
+    const nextTurn = this.deriveTurnFromServiceTime(specialService?.startTime ?? nextServiceTime);
     if (!specialService) await this.validateBookingException(restaurantId, nextBranchId, nextServiceDate, nextServiceTime);
     const nextDurationMinutes = specialService?.durationMinutes || reservation.durationMinutes;
     const nextTurnoverMinutes = specialService?.turnoverMinutes ?? reservation.turnoverMinutes;

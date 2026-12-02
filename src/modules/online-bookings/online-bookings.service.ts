@@ -4,14 +4,15 @@ import { randomUUID } from "node:crypto";
 import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { RequestUser } from "../../common/auth/request-user";
-import { MINUTES_PER_DAY, specialServiceEndMinutes, timeToMinutes } from "../../common/utils/service-clock";
+import { BOOKING_INTERVAL_MINUTES, isSpecialServiceArrival, isWithinSpecialService, MINUTES_PER_DAY, specialServiceDurationAt, specialServiceEndMinutes, timeToMinutes } from "../../common/utils/service-clock";
 import { AuditService } from "../audit/audit.service";
 import { PrismaService } from "../prisma/prisma.service";
 import type { PreferredFeature } from "../reservations/preferred-features";
 import { ReservationsService } from "../reservations/reservations.service";
 import { mothersDayNotice, publicBookingTimeAllowed } from "./mothers-day";
 
-type Schedule = { isEnabled: boolean; startTime: string; endTime: string; intervalMin: number; service?: "lunch" | "dinner"; durationMinutes?: number; turnoverMinutes?: number; label?: string; specialServiceId?: string };
+type Schedule = { isEnabled: boolean; startTime: string; endTime: string; lastArrivalTime?: string | null; intervalMin: number; service?: "lunch" | "dinner"; durationMinutes?: number; turnoverMinutes?: number; label?: string; specialServiceId?: string };
+type SpecialServiceInput = { id?: string; label: string; startTime: string; endTime: string; lastArrivalTime?: string | null };
 type BookingExceptionInput = {
   branchId: string;
   serviceDate: string;
@@ -21,7 +22,6 @@ type BookingExceptionInput = {
 };
 const requests = new Map<string, number[]>();
 const ARGENTINA_TIMEZONE = "America/Argentina/Buenos_Aires";
-const PUBLIC_BOOKING_INTERVAL_MINUTES = 15;
 export const PUBLIC_BOOKING_LOGO_MAX_BYTES = 2 * 1024 * 1024;
 export type UploadedBookingLogo = { mimetype: string; buffer: Buffer; size: number };
 const BOOKING_LOGO_FOLDER = "restaurants/booking-logos";
@@ -50,20 +50,34 @@ function exceptionAuditState(exception: { type: BookingExceptionType; windows: P
 }
 
 // Weekly/custom windows describe arrival times, offered every 15 minutes and
-// including the configured end time. Special services reserve the whole
-// defined turn and keep their configured cadence and duration.
+// including the configured end time. A special arrival window instead ends
+// bookings at a shared closing time and has its own last arrival.
 export function bookingStartTimes(schedule: Schedule, fallbackDurationMinutes: number): string[] {
   const durationMinutes = schedule.durationMinutes || fallbackDurationMinutes;
   const turnoverMinutes = schedule.turnoverMinutes || 0;
-  const latestStart = schedule.specialServiceId
+  const fixedSpecialService = schedule.specialServiceId && !schedule.lastArrivalTime;
+  const latestStart = fixedSpecialService
     ? Math.min(MINUTES_PER_DAY - 1, specialServiceEndMinutes(schedule.startTime, schedule.endTime) - durationMinutes - turnoverMinutes)
-    : timeToMinutes(schedule.endTime);
-  const intervalMin = schedule.specialServiceId ? schedule.intervalMin : PUBLIC_BOOKING_INTERVAL_MINUTES;
+    : timeToMinutes(schedule.lastArrivalTime || schedule.endTime);
+  const intervalMin = fixedSpecialService ? schedule.intervalMin : BOOKING_INTERVAL_MINUTES;
   const times: string[] = [];
   for (let minute = timeToMinutes(schedule.startTime); intervalMin > 0 && minute <= latestStart; minute += intervalMin) {
     times.push(minutesToTime(minute));
   }
   return times;
+}
+
+function bookingSlots(schedules: Schedule[], fallbackDurationMinutes: number) {
+  const specialServices = schedules.filter((schedule) => schedule.specialServiceId);
+  return schedules.flatMap((schedule) => bookingStartTimes(schedule, fallbackDurationMinutes)
+    .filter((time) => schedule.specialServiceId || !specialServices.some((item) => isWithinSpecialService(item, time)))
+    .map((time) => ({
+      time,
+      durationMinutes: specialServiceDurationAt(schedule, time) || fallbackDurationMinutes,
+      turnoverMinutes: schedule.turnoverMinutes || 0,
+      departureTime: schedule.specialServiceId ? schedule.endTime : undefined
+    })))
+    .sort((a, b) => a.time.localeCompare(b.time));
 }
 
 @Injectable()
@@ -97,7 +111,7 @@ export class OnlineBookingsService {
     const restaurantId = this.restaurantScope(user);
     return this.prisma.specialService.findMany({ where: { restaurantId, branchId: input.branchId, ...(input.serviceDate ? { serviceDate: serviceDate(input.serviceDate) } : {}) }, orderBy: [{ serviceDate: "asc" }, { position: "asc" }] });
   }
-  async saveSpecialServices(user: RequestUser, input: { branchId: string; serviceDate: string; services: Array<{ id?: string; label: string; startTime: string; endTime: string }> }) {
+  async saveSpecialServices(user: RequestUser, input: { branchId: string; serviceDate: string; services: SpecialServiceInput[] }) {
     const restaurantId = this.assertOwner(user);
     const date = serviceDate(input.serviceDate);
     const branch = await this.prisma.branch.findFirst({ where: { id: input.branchId, restaurantId }, select: { id: true } });
@@ -111,18 +125,45 @@ export class OnlineBookingsService {
         throw new BadRequestException("Los servicios especiales no pueden superponerse.");
       }
     }
-    const existing = await this.prisma.specialService.findMany({ where: { restaurantId, branchId: input.branchId, serviceDate: date }, include: { reservations: { select: { id: true } } } });
-    const incomingIds = new Set(input.services.flatMap((item) => item.id ? [item.id] : []));
+    const existing = await this.prisma.specialService.findMany({
+      where: { restaurantId, branchId: input.branchId, serviceDate: date },
+      include: { reservations: { select: { serviceTime: true } } }
+    });
+    const existingById = new Map(existing.map((item) => [item.id, item]));
+    const ids = input.services.flatMap((item) => item.id ? [item.id] : []);
+    const incomingIds = new Set(ids);
+    if (incomingIds.size !== ids.length || ids.some((id) => !existingById.has(id))) {
+      throw new BadRequestException("Los servicios a editar deben pertenecer a la sede y fecha seleccionadas.");
+    }
+    const services = input.services.map((item) => ({
+      ...item,
+      lastArrivalTime: item.lastArrivalTime === undefined && item.id
+        ? existingById.get(item.id)?.lastArrivalTime ?? null
+        : item.lastArrivalTime ?? null
+    }));
+    if (services.some((item) => item.lastArrivalTime && !isSpecialServiceArrival(item, item.lastArrivalTime))) {
+      throw new BadRequestException("La última llegada debe quedar antes del cierre y seguir los intervalos de 15 minutos desde la primera llegada.");
+    }
     for (const current of existing) {
-      const next = input.services.find((item) => item.id === current.id);
-      if (current.reservations.length && (!next || current.startTime !== next.startTime || current.endTime !== next.endTime)) throw new ConflictException("No se puede modificar o eliminar una franja con reservas asociadas.");
-      if (current.reservations.length && !incomingIds.has(current.id)) throw new ConflictException("No se puede eliminar una franja con reservas asociadas.");
+      if (!current.reservations.length) continue;
+      const next = services.find((item) => item.id === current.id);
+      if (!next || current.startTime !== next.startTime || current.endTime !== next.endTime) {
+        throw new ConflictException("No se puede modificar o eliminar una franja con reservas asociadas.");
+      }
+      if ((current.lastArrivalTime ?? null) !== next.lastArrivalTime &&
+          current.reservations.some((reservation) => !isSpecialServiceArrival(next, reservation.serviceTime))) {
+        throw new ConflictException("La franja de llegadas debe incluir todos los horarios que ya tienen reservas.");
+      }
     }
     await this.prisma.$transaction(async (tx) => {
       await tx.specialService.deleteMany({ where: { restaurantId, branchId: input.branchId, serviceDate: date, id: { notIn: [...incomingIds] } } });
-      for (const [position, item] of input.services.entries()) {
+      for (const [position, item] of services.entries()) {
         const serviceMinutes = specialServiceEndMinutes(item.startTime, item.endTime) - timeToMinutes(item.startTime);
-        const data = { label: item.label.trim(), startTime: item.startTime, endTime: item.endTime, intervalMin: serviceMinutes, durationMinutes: serviceMinutes, turnoverMinutes: 0, position };
+        const data = {
+          label: item.label.trim(), startTime: item.startTime, endTime: item.endTime, lastArrivalTime: item.lastArrivalTime,
+          intervalMin: item.lastArrivalTime ? BOOKING_INTERVAL_MINUTES : serviceMinutes,
+          durationMinutes: serviceMinutes, turnoverMinutes: 0, position
+        };
         if (item.id) await tx.specialService.update({ where: { id: item.id }, data });
         else await tx.specialService.create({ data: { restaurantId, branchId: input.branchId, serviceDate: date, ...data } });
       }
@@ -166,7 +207,7 @@ export class OnlineBookingsService {
     if (!specialServices.length) return regular;
     const specialTurns = new Set(specialServices.map((item) => timeToMinutes(item.startTime) < 17 * 60 ? "lunch" : "dinner"));
     return [
-      ...specialServices.map((item) => ({ isEnabled: true, startTime: item.startTime, endTime: item.endTime, intervalMin: item.intervalMin, durationMinutes: item.durationMinutes, turnoverMinutes: item.turnoverMinutes, label: item.label, specialServiceId: item.id })),
+      ...specialServices.map((item) => ({ isEnabled: true, startTime: item.startTime, endTime: item.endTime, lastArrivalTime: item.lastArrivalTime, intervalMin: item.intervalMin, durationMinutes: item.durationMinutes, turnoverMinutes: item.turnoverMinutes, label: item.label, specialServiceId: item.id })),
       ...regular.filter((item) => !specialTurns.has(item.service || (timeToMinutes(item.startTime) < 17 * 60 ? "lunch" : "dinner")))
     ].sort((a, b) => timeToMinutes(a.startTime) - timeToMinutes(b.startTime));
   }
@@ -313,11 +354,11 @@ export class OnlineBookingsService {
     const schedules = await this.schedulesFor(restaurant.id, branch.id, input.date, ARGENTINA_TIMEZONE);
     if (!schedules.length) return { date: input.date, partySize: input.partySize, slots: [] };
     const slots: Array<{ time: string; available: boolean; departureTime?: string }> = [];
-    for (const schedule of schedules) for (const time of bookingStartTimes(schedule, branch.onlineBookingDurationMinutes)) {
+    for (const { time, durationMinutes, turnoverMinutes, departureTime } of bookingSlots(schedules, branch.onlineBookingDurationMinutes)) {
       if (!publicBookingTimeAllowed(restaurant, input.date, time)) continue;
       if (!this.meetsAdvance(input.date, time, await this.minimumAdvance(restaurant.id, input.date, time, ARGENTINA_TIMEZONE, settings.minAdvanceMinutes), ARGENTINA_TIMEZONE)) continue;
-      const available = await this.reservations.findAvailableRoomForRestaurant({ restaurantId: restaurant.id, branchId: branch.id, partySize: input.partySize, serviceDate: input.date, serviceTime: time, preferredFeatures: input.preferredFeatures, durationMinutes: schedule.durationMinutes || branch.onlineBookingDurationMinutes, turnoverMinutes: schedule.turnoverMinutes || 0 });
-      if (available) slots.push({ time, available: true, ...(schedule.specialServiceId ? { departureTime: schedule.endTime } : {}) });
+      const available = await this.reservations.findAvailableRoomForRestaurant({ restaurantId: restaurant.id, branchId: branch.id, partySize: input.partySize, serviceDate: input.date, serviceTime: time, preferredFeatures: input.preferredFeatures, durationMinutes, turnoverMinutes });
+      if (available) slots.push({ time, available: true, ...(departureTime ? { departureTime } : {}) });
     }
     return { date: input.date, partySize: input.partySize, slots };
   }
@@ -360,15 +401,11 @@ export class OnlineBookingsService {
   // A date is only offered when at least one slot can actually seat the party,
   // using the same single-table/combination resolution as the availability endpoint.
   private async branchHasBookableSlot(input: { restaurant: { slug?: string; name?: string }; restaurantId: string; branchId: string; fallbackDurationMinutes: number; date: string; partySize: number; schedules: Schedule[]; settings: { minAdvanceMinutes: number } }) {
-    for (const schedule of input.schedules) {
-      const durationMinutes = schedule.durationMinutes || input.fallbackDurationMinutes;
-      const turnoverMinutes = schedule.turnoverMinutes || 0;
-      for (const time of bookingStartTimes(schedule, input.fallbackDurationMinutes)) {
-        if (!publicBookingTimeAllowed(input.restaurant, input.date, time)) continue;
-        if (!this.meetsAdvance(input.date, time, await this.minimumAdvance(input.restaurantId, input.date, time, ARGENTINA_TIMEZONE, input.settings.minAdvanceMinutes), ARGENTINA_TIMEZONE)) continue;
-        const available = await this.reservations.findAvailableRoomForRestaurant({ restaurantId: input.restaurantId, branchId: input.branchId, partySize: input.partySize, serviceDate: input.date, serviceTime: time, durationMinutes, turnoverMinutes });
-        if (available) return true;
-      }
+    for (const { time, durationMinutes, turnoverMinutes } of bookingSlots(input.schedules, input.fallbackDurationMinutes)) {
+      if (!publicBookingTimeAllowed(input.restaurant, input.date, time)) continue;
+      if (!this.meetsAdvance(input.date, time, await this.minimumAdvance(input.restaurantId, input.date, time, ARGENTINA_TIMEZONE, input.settings.minAdvanceMinutes), ARGENTINA_TIMEZONE)) continue;
+      const available = await this.reservations.findAvailableRoomForRestaurant({ restaurantId: input.restaurantId, branchId: input.branchId, partySize: input.partySize, serviceDate: input.date, serviceTime: time, durationMinutes, turnoverMinutes });
+      if (available) return true;
     }
     return false;
   }
@@ -381,13 +418,14 @@ export class OnlineBookingsService {
     if (input.partySize < settings.minPartySize || input.partySize > settings.maxPartySize) throw new BadRequestException("Party size is outside the allowed range");
     this.validateWindow(input.date, settings, ARGENTINA_TIMEZONE);
     const schedules = await this.schedulesFor(restaurant.id, branch.id, input.date, ARGENTINA_TIMEZONE);
-    const schedule = schedules.find((item) => bookingStartTimes(item, branch.onlineBookingDurationMinutes).includes(input.time));
-    if (!schedule || !publicBookingTimeAllowed(restaurant, input.date, input.time)) throw new ConflictException({ code: "SLOT_UNAVAILABLE", message: "This time is no longer available" });
+    const slot = bookingSlots(schedules, branch.onlineBookingDurationMinutes).find(({ time }) => time === input.time);
+    if (!slot || !publicBookingTimeAllowed(restaurant, input.date, input.time)) throw new ConflictException({ code: "SLOT_UNAVAILABLE", message: "This time is no longer available" });
     if (!this.meetsAdvance(input.date, input.time, await this.minimumAdvance(restaurant.id, input.date, input.time, ARGENTINA_TIMEZONE, settings.minAdvanceMinutes), ARGENTINA_TIMEZONE)) throw new ConflictException({ code: "SLOT_UNAVAILABLE", message: "This time is no longer available" });
-    const available = await this.reservations.findAvailableRoomForRestaurant({ restaurantId: restaurant.id, branchId: branch.id, partySize: input.partySize, serviceDate: input.date, serviceTime: input.time, preferredFeatures: input.preferredFeatures, durationMinutes: schedule.durationMinutes || branch.onlineBookingDurationMinutes, turnoverMinutes: schedule.turnoverMinutes || 0 });
+    const { durationMinutes, turnoverMinutes } = slot;
+    const available = await this.reservations.findAvailableRoomForRestaurant({ restaurantId: restaurant.id, branchId: branch.id, partySize: input.partySize, serviceDate: input.date, serviceTime: input.time, preferredFeatures: input.preferredFeatures, durationMinutes, turnoverMinutes });
     if (!available) throw new ConflictException({ code: "SLOT_UNAVAILABLE", message: "This time is no longer available" });
     try {
-      const reservation = await this.reservations.createReservationForRestaurant(restaurant.id, { branchId: branch.id, roomId: available.roomId, fullName: input.fullName, phone: input.phone, partySize: input.partySize, serviceDate: input.date, serviceTime: input.time, preferredFeatures: input.preferredFeatures, notes: input.notes, durationMinutes: schedule.durationMinutes || branch.onlineBookingDurationMinutes, turnoverMinutes: schedule.turnoverMinutes || 0 }, { source: "public_web" });
+      const reservation = await this.reservations.createReservationForRestaurant(restaurant.id, { branchId: branch.id, roomId: available.roomId, fullName: input.fullName, phone: input.phone, partySize: input.partySize, serviceDate: input.date, serviceTime: input.time, preferredFeatures: input.preferredFeatures, notes: input.notes, durationMinutes, turnoverMinutes }, { source: "public_web" });
       return { status: reservation.status, deposit: reservation.deposit ? { requiredAmount: reservation.deposit.requiredAmount, dueAt: reservation.deposit.dueAt, instructions: reservation.deposit.ruleSnapshot } : null, code: reservation.code, date: input.date, time: reservation.serviceTime, partySize: reservation.partySize, branch: branch.name, restaurant: restaurant.name };
     } catch (error) {
       if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2002") throw new ConflictException({ code: "SLOT_UNAVAILABLE", message: "This time is no longer available" });

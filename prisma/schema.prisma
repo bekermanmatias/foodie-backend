@@ -664,6 +664,7 @@ model SpecialService {
   label           String
   startTime       String
   endTime         String
+  lastArrivalTime String?
   intervalMin     Int      @default(15)
   durationMinutes Int      @default(120)
   turnoverMinutes Int      @default(0)
