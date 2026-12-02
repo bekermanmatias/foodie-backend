@@ -4,6 +4,7 @@ import { randomUUID } from "node:crypto";
 import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { RequestUser } from "../../common/auth/request-user";
+import { MINUTES_PER_DAY, specialServiceEndMinutes, timeToMinutes } from "../../common/utils/service-clock";
 import { AuditService } from "../audit/audit.service";
 import { PrismaService } from "../prisma/prisma.service";
 import type { PreferredFeature } from "../reservations/preferred-features";
@@ -26,7 +27,6 @@ function weekday(date: string, timezone: string) {
   const day = new Intl.DateTimeFormat("en-US", { timeZone: timezone, weekday: "short" }).format(new Date(`${date}T12:00:00Z`));
   return ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"].indexOf(day);
 }
-function timeToMinutes(value: string) { const [hours, minutes] = value.split(":").map(Number); return hours * 60 + minutes; }
 function minutesToTime(value: number) { return `${String(Math.floor(value / 60)).padStart(2, "0")}:${String(value % 60).padStart(2, "0")}`; }
 
 // Weekly/custom windows describe arrival times, offered every 15 minutes and
@@ -35,10 +35,12 @@ function minutesToTime(value: number) { return `${String(Math.floor(value / 60))
 export function bookingStartTimes(schedule: Schedule, fallbackDurationMinutes: number): string[] {
   const durationMinutes = schedule.durationMinutes || fallbackDurationMinutes;
   const turnoverMinutes = schedule.turnoverMinutes || 0;
-  const end = timeToMinutes(schedule.endTime);
+  const latestStart = schedule.specialServiceId
+    ? Math.min(MINUTES_PER_DAY - 1, specialServiceEndMinutes(schedule.startTime, schedule.endTime) - durationMinutes - turnoverMinutes)
+    : timeToMinutes(schedule.endTime);
   const intervalMin = schedule.specialServiceId ? schedule.intervalMin : PUBLIC_BOOKING_INTERVAL_MINUTES;
   const times: string[] = [];
-  for (let minute = timeToMinutes(schedule.startTime); intervalMin > 0 && (schedule.specialServiceId ? minute + durationMinutes + turnoverMinutes <= end : minute <= end); minute += intervalMin) {
+  for (let minute = timeToMinutes(schedule.startTime); intervalMin > 0 && minute <= latestStart; minute += intervalMin) {
     times.push(minutesToTime(minute));
   }
   return times;
@@ -81,9 +83,14 @@ export class OnlineBookingsService {
     const branch = await this.prisma.branch.findFirst({ where: { id: input.branchId, restaurantId }, select: { id: true } });
     if (!branch) throw new ForbiddenException("Invalid branch");
     const labels = new Set(input.services.map((item) => item.label.trim().toLocaleLowerCase()));
-    if (labels.size !== input.services.length || input.services.some((item) => !item.label.trim() || timeToMinutes(item.endTime) <= timeToMinutes(item.startTime))) throw new BadRequestException("Invalid special service");
+    if (labels.size !== input.services.length || input.services.some((item) => !item.label.trim() || item.endTime === item.startTime)) throw new BadRequestException("Cada servicio necesita un nombre distinto y horarios de entrada y salida diferentes.");
     const ordered = [...input.services].sort((a, b) => timeToMinutes(a.startTime) - timeToMinutes(b.startTime));
-    if (ordered.some((item, index) => index > 0 && timeToMinutes(item.startTime) < timeToMinutes(ordered[index - 1].endTime))) throw new BadRequestException("Special services cannot overlap");
+    for (let index = 1; index < ordered.length; index++) {
+      const previous = ordered[index - 1];
+      if (timeToMinutes(ordered[index].startTime) < specialServiceEndMinutes(previous.startTime, previous.endTime)) {
+        throw new BadRequestException("Los servicios especiales no pueden superponerse.");
+      }
+    }
     const existing = await this.prisma.specialService.findMany({ where: { restaurantId, branchId: input.branchId, serviceDate: date }, include: { reservations: { select: { id: true } } } });
     const incomingIds = new Set(input.services.flatMap((item) => item.id ? [item.id] : []));
     for (const current of existing) {
@@ -94,7 +101,7 @@ export class OnlineBookingsService {
     await this.prisma.$transaction(async (tx) => {
       await tx.specialService.deleteMany({ where: { restaurantId, branchId: input.branchId, serviceDate: date, id: { notIn: [...incomingIds] } } });
       for (const [position, item] of input.services.entries()) {
-        const serviceMinutes = timeToMinutes(item.endTime) - timeToMinutes(item.startTime);
+        const serviceMinutes = specialServiceEndMinutes(item.startTime, item.endTime) - timeToMinutes(item.startTime);
         const data = { label: item.label.trim(), startTime: item.startTime, endTime: item.endTime, intervalMin: serviceMinutes, durationMinutes: serviceMinutes, turnoverMinutes: 0, position };
         if (item.id) await tx.specialService.update({ where: { id: item.id }, data });
         else await tx.specialService.create({ data: { restaurantId, branchId: input.branchId, serviceDate: date, ...data } });
@@ -197,12 +204,23 @@ export class OnlineBookingsService {
     const branchIds = new Set((await this.prisma.branch.findMany({ where: { restaurantId }, select: { id: true } })).map((item) => item.id));
     if ([...input.bookingWindows, ...input.exceptions, ...(input.branchDurations || [])].some((item) => !branchIds.has(item.branchId))) throw new ForbiddenException("Invalid branch");
     if (input.bookingWindows.some((item) => timeToMinutes(item.endTime) <= timeToMinutes(item.startTime))) throw new BadRequestException("End time must be after start time");
-    if (input.exceptions.some((item) => item.type === "custom_hours" && (!item.windows?.length || item.windows.some((window) => timeToMinutes(window.endTime) <= timeToMinutes(window.startTime))))) throw new BadRequestException("Invalid date exception");
+    if (input.exceptions.some((item) => item.type === "custom_hours" && item.windows?.some((window) => timeToMinutes(window.endTime) <= timeToMinutes(window.startTime)))) throw new BadRequestException("Invalid date exception");
     if (new Set(input.exceptions.map((item) => `${item.branchId}:${item.serviceDate}`)).size !== input.exceptions.length) throw new BadRequestException("Only one exception is allowed per branch and date");
     const currentSettings = await this.prisma.onlineBookingSettings.findUnique({ where: { restaurantId }, select: { whatsappPhone: true } });
     const bookingWhatsappPhone = input.whatsappPhone === undefined ? currentSettings?.whatsappPhone : input.whatsappPhone;
     if (input.exceptions.some((item) => item.type === "whatsapp_only") && !bookingWhatsappPhone?.replace(/\D/g, "")) throw new BadRequestException("Configurá el WhatsApp de reservas antes de activar Solo WhatsApp.");
     await this.prisma.$transaction(async (tx) => {
+      const specialOnlyDates = input.exceptions.filter((item) => item.type === "custom_hours" && !item.windows?.length);
+      if (specialOnlyDates.length) {
+        const services = await tx.specialService.findMany({
+          where: { restaurantId, OR: specialOnlyDates.map((item) => ({ branchId: item.branchId, serviceDate: serviceDate(item.serviceDate) })) },
+          select: { branchId: true, serviceDate: true }
+        });
+        const configured = new Set(services.map((item) => `${item.branchId}:${item.serviceDate.toISOString().slice(0, 10)}`));
+        if (specialOnlyDates.some((item) => !configured.has(`${item.branchId}:${item.serviceDate}`))) {
+          throw new BadRequestException("Agregá al menos un servicio especial para cada sede y fecha con Horario especial.");
+        }
+      }
       const oldExceptions = await tx.bookingException.findMany({ where: { restaurantId }, select: { branchId: true, serviceDate: true, type: true, windows: true } });
       const previous = new Map(oldExceptions.map((item) => [`${item.branchId}:${item.serviceDate.toISOString().slice(0, 10)}`, { type: item.type, windows: item.windows || [] }]));
       const next = new Map(input.exceptions.map((item) => [`${item.branchId}:${item.serviceDate}`, { type: item.type, windows: item.type === "custom_hours" ? item.windows || [] : [] }]));

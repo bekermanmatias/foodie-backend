@@ -4,6 +4,7 @@ import { BadRequestException, ConflictException, ForbiddenException, NotFoundExc
 import { PrismaService } from "../prisma/prisma.service";
 import type { RequestUser } from "../../common/auth/request-user";
 import { createReservationCode, normalizeReservationCode } from "../../common/utils/code";
+import { MINUTES_PER_DAY, specialServiceEndMinutes } from "../../common/utils/service-clock";
 import { RealtimeService } from "../realtime/realtime.service";
 import { AuditService } from "../audit/audit.service";
 import { Prisma, ReservationSource, ReservationStatus } from "@prisma/client";
@@ -60,6 +61,7 @@ export class ReservationsService {
     if (exception.type !== "custom_hours") throw new ConflictException("El restaurante no toma reservas en esta fecha.");
     const service = this.deriveTurnFromServiceTime(serviceTime) === "mediodia" ? "lunch" : "dinner";
     const windows = Array.isArray(exception.windows) ? exception.windows as Array<{ service?: string; startTime?: string; endTime?: string }> : [];
+    if (!windows.length) return; // The special-services-only rule is for the public portal.
     const window = windows.find((item) => item.service === service && item.startTime && item.endTime && serviceTime >= item.startTime && serviceTime <= item.endTime);
     if (!window) throw new ConflictException("El turno seleccionado no está disponible para esta fecha.");
   }
@@ -895,10 +897,10 @@ export class ReservationsService {
     const start = this.timeToMinutes(serviceTime);
     const service = services.find((item) => {
       const windowStart = this.timeToMinutes(item.startTime);
-      const windowEnd = this.timeToMinutes(item.endTime);
+      const windowEnd = specialServiceEndMinutes(item.startTime, item.endTime);
       return start === windowStart && start + item.durationMinutes + item.turnoverMinutes <= windowEnd;
     });
-    if (!service && services.some((item) => this.deriveTurnFromServiceTime(item.startTime) === this.deriveTurnFromServiceTime(serviceTime) || (serviceTime >= item.startTime && serviceTime < item.endTime))) {
+    if (!service && services.some((item) => this.deriveTurnFromServiceTime(item.startTime) === this.deriveTurnFromServiceTime(serviceTime) || (serviceTime >= item.startTime && start < specialServiceEndMinutes(item.startTime, item.endTime)))) {
       throw new ConflictException("El horario no pertenece a una franja especial disponible o invade el tiempo de recambio.");
     }
     return service || null;
@@ -1888,18 +1890,24 @@ export class ReservationsService {
 
     const requestedStart = this.timeToMinutes(input.serviceTime || "20:00");
     const requestedEnd = requestedStart + (input.durationMinutes || 180) + (input.turnoverMinutes || 0);
+    const dayStart = input.serviceDate.getTime();
+    const dayLength = MINUTES_PER_DAY * 60_000;
     const reservations = await client.reservation.findMany({
       where: {
         restaurantId: input.restaurantId,
         roomId: input.roomId,
-        serviceDate: input.serviceDate,
+        serviceDate: {
+          gte: new Date(dayStart - dayLength),
+          lte: new Date(dayStart + (requestedEnd > MINUTES_PER_DAY ? dayLength : 0))
+        },
         status: { notIn: ["cancelled", "completed", "no_show"] },
         ...(input.excludeReservationId ? { NOT: { id: input.excludeReservationId } } : {})
       },
-      select: { serviceTime: true, durationMinutes: true, turnoverMinutes: true, tables: { select: { tableId: true } } }
+      select: { serviceDate: true, serviceTime: true, durationMinutes: true, turnoverMinutes: true, tables: { select: { tableId: true } } }
     });
     const takenIds = new Set(reservations.flatMap((reservation) => {
-      const start = this.timeToMinutes(reservation.serviceTime);
+      const minutesFromDayStart = (reservation.serviceDate.getTime() - dayStart) / 60_000;
+      const start = minutesFromDayStart + this.timeToMinutes(reservation.serviceTime);
       const overlaps = requestedStart < start + reservation.durationMinutes + reservation.turnoverMinutes && start < requestedEnd;
       return overlaps ? reservation.tables.map((item) => item.tableId) : [];
     }));

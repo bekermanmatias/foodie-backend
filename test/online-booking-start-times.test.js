@@ -1,5 +1,6 @@
 const { test } = require("node:test");
 const assert = require("node:assert/strict");
+const { OnlineBookingsController } = require("../dist/modules/online-bookings/online-bookings.controller.js");
 const { bookingStartTimes, OnlineBookingsService } = require("../dist/modules/online-bookings/online-bookings.service.js");
 const { ReservationsService } = require("../dist/modules/reservations/reservations.service.js");
 
@@ -22,6 +23,100 @@ test("special services keep their full reserved duration within each turn", () =
   assert.deepEqual(first, ["12:00"]);
   assert.deepEqual(second, ["14:30"]);
   assert.deepEqual(tooShort, []);
+});
+
+test("one overnight service can be saved and offered as the only public arrival for a date", async () => {
+  const month = new Date(Date.UTC(new Date().getUTCFullYear(), new Date().getUTCMonth() + 2, 1)).toISOString().slice(0, 7);
+  const date = `${month}-25`;
+  const user = { sub: "owner", scope: "restaurant", role: "restaurant_owner", restaurantId: "restaurant" };
+  const branch = { id: "branch", publicSlug: "puerto-madero", isEnabled: true, publicBookingEnabled: true, onlineBookingDurationMinutes: 180 };
+  const settings = { isEnabled: true, accentColor: "#FF5A00", minPartySize: 1, maxPartySize: 10, maxAdvanceDays: 180, minAdvanceMinutes: 0 };
+  const restaurant = { id: user.restaurantId, isActive: true, onlineBooking: settings };
+  const config = { ...settings, bookingWindows: [], exceptions: [{ branchId: branch.id, serviceDate: date, type: "custom_hours", windows: [] }] };
+  const serviceDate = new Date(`${date}T00:00:00.000Z`);
+  const special = { label: "Navidad", startTime: "19:00", endTime: "00:30" };
+  let saved;
+  let exception;
+  const prisma = {
+    restaurant: { findUnique: async () => restaurant },
+    branch: { findFirst: async () => branch, findMany: async () => [branch] },
+    specialService: {
+      findMany: async () => saved ? [saved] : [],
+      deleteMany: async () => {},
+      create: async ({ data }) => { saved = { id: "navidad", ...data }; }
+    },
+    onlineBookingSettings: { findUnique: async () => settings, upsert: async () => {} },
+    restaurantCustomization: { upsert: async () => {} },
+    onlineBookingSchedule: { deleteMany: async () => {} },
+    bookingWindow: { deleteMany: async () => {} },
+    bookingException: {
+      findMany: async () => [],
+      deleteMany: async () => {},
+      createMany: async ({ data }) => { [exception] = data; },
+      findFirst: async () => exception,
+      findUnique: async () => exception
+    },
+    bookingCutoffRule: { findFirst: async () => null },
+    auditLog: { create: async () => {} },
+    $transaction: async (fn) => fn(prisma)
+  };
+  const reservations = new ReservationsService(prisma, {}, {});
+  let created;
+  reservations.findAvailableRoomForRestaurant = async (input) => {
+    const service = await reservations.resolveSpecialService(user.restaurantId, branch.id, serviceDate, input.serviceTime);
+    assert.equal(service.durationMinutes, 330);
+    assert.equal(input.durationMinutes, 330);
+    return { roomId: "room" };
+  };
+  reservations.createReservationForRestaurant = async (_restaurantId, input) => {
+    created = input;
+    return { code: "ABC123", serviceTime: input.serviceTime, partySize: input.partySize };
+  };
+  const service = new OnlineBookingsService(prisma, reservations, { log: async () => {} });
+  service.getOwnerConfig = async () => config;
+  const owner = new OnlineBookingsController(service);
+
+  await assert.rejects(owner.save(user, config), { status: 400 });
+  const rows = await owner.saveSpecialServices(user, { branchId: branch.id, serviceDate: date, services: [special] });
+  assert.deepEqual(rows.map(({ durationMinutes, intervalMin }) => [durationMinutes, intervalMin]), [[330, 330]]);
+  await owner.save(user, config);
+  await reservations.validateBookingException(user.restaurantId, branch.id, serviceDate, "12:00");
+  const query = { branch: branch.publicSlug, date, partySize: 2, preferredFeatures: [] };
+  const availability = await service.availability("slug", query, "overnight");
+  assert.deepEqual(availability.slots, [{ time: "19:00", available: true, departureTime: "00:30" }]);
+  const input = { ...query, fullName: "Test Guest", phone: "1234567" };
+  for (const time of ["12:00", "19:15", "00:30"]) {
+    await assert.rejects(service.createPublicReservation("slug", { ...input, time }, "overnight"), { status: 409 });
+  }
+  await service.createPublicReservation("slug", { ...input, time: "19:00" }, "overnight");
+  assert.equal(created.durationMinutes, 330);
+});
+
+test("a table reserved until 00:30 is unavailable on both sides of midnight", async () => {
+  const night = new Date("2026-12-25");
+  const morning = new Date("2026-12-26");
+  const table = { id: "table", seats: 2 };
+  const booking = (serviceDate, serviceTime, durationMinutes) => ({
+    serviceDate, serviceTime, durationMinutes, turnoverMinutes: 0, tables: [{ tableId: table.id }]
+  });
+  let reservations = [booking(night, "19:00", 330)];
+  const prisma = {
+    table: { findMany: async () => [table] },
+    reservation: {
+      findMany: async ({ where }) => reservations.filter(({ serviceDate }) => serviceDate >= where.serviceDate.gte && serviceDate <= where.serviceDate.lte)
+    },
+    serviceState: { findMany: async () => [] },
+    reservationRoomAssignment: { findMany: async () => [] }
+  };
+  const service = new ReservationsService(prisma, {}, {});
+  const availability = (serviceDate, serviceTime, durationMinutes) => service.listAvailableTables(prisma, {
+    restaurantId: "restaurant", roomId: "room", partySize: 2, serviceDate, serviceTime, durationMinutes
+  });
+
+  assert.deepEqual(await availability(morning, "00:15", 180), []);
+  assert.deepEqual(await availability(morning, "00:30", 180), [table]);
+  reservations = [booking(morning, "00:15", 180)];
+  assert.deepEqual(await availability(night, "19:00", 330), []);
 });
 
 test("calendar, availability and creation agree on weekly and special-service starts", async () => {

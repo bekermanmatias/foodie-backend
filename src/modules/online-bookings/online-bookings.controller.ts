@@ -9,7 +9,7 @@ import { preferredFeaturesSchema } from "../reservations/preferred-features";
 import { OnlineBookingsService, PUBLIC_BOOKING_LOGO_MAX_BYTES, type UploadedBookingLogo } from "./online-bookings.service";
 
 const clock = z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/);
-const specialServicesSchema = z.object({ branchId: z.string().min(1), serviceDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/), services: z.array(z.object({ id: z.string().min(1).optional(), label: z.string().trim().min(1).max(80), startTime: clock, endTime: clock })).min(2).max(12) });
+const specialServicesSchema = z.object({ branchId: z.string().min(1), serviceDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/), services: z.array(z.object({ id: z.string().min(1).optional(), label: z.string().trim().min(1).max(80), startTime: clock, endTime: clock })).min(1).max(12) });
 const configSchema = z.object({
   isEnabled: z.boolean(), coverImageUrl: z.string().url().max(1000).nullable().optional(), whatsappPhone: z.string().trim().regex(/^\+?[0-9\s()\-]{7,30}$/).nullable().optional(),
   accentColor: z.string().regex(/^#[0-9a-fA-F]{6}$/), publicTheme: z.enum(["classic", "campo", "bistro", "nocturno"]).optional().default("classic"), minAdvanceMinutes: z.number().int().min(0).max(10080),
@@ -23,7 +23,11 @@ const configSchema = z.object({
   branchDurations: z.array(z.object({ branchId: z.string().min(1), durationMinutes: z.number().int().min(15).max(720) })).max(100).optional(),
   bookingWindows: z.array(z.object({ branchId: z.string().min(1), weekday: z.number().int().min(0).max(6), service: z.enum(["lunch", "dinner"]), isEnabled: z.boolean(), startTime: clock, endTime: clock, intervalMin: z.number().int().min(5).max(180) })).max(140),
   exceptions: z.array(z.object({ branchId: z.string().min(1), serviceDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/), type: z.enum(["closed", "custom_hours", "fully_booked", "booking_disabled", "whatsapp_only"]), windows: z.array(z.object({ service: z.enum(["lunch", "dinner"]), startTime: clock, endTime: clock, intervalMin: z.number().int().min(5).max(180) })).max(2).optional() })).max(365)
-}).refine((value) => value.maxPartySize >= value.minPartySize, "Invalid party size range").refine((value) => !value.remindersEnabled || (value.reminderPartySizeFrom && value.reminderHoursBefore), "Reminder configuration is required when reminders are enabled").refine((value) => new Set(value.bookingWindows.map((item) => `${item.branchId}:${item.weekday}:${item.service}`)).size === value.bookingWindows.length, "Only one lunch and one dinner window are allowed per day").refine((value) => value.exceptions.every((item) => item.type !== "custom_hours" ? true : Boolean(item.windows?.length)), "Custom date hours require at least one service window").refine((value) => value.exceptions.every((item) => !item.windows || new Set(item.windows.map((window) => window.service)).size === item.windows.length), "Only one window per service is allowed");
+})
+  .refine((value) => value.maxPartySize >= value.minPartySize, "Invalid party size range")
+  .refine((value) => !value.remindersEnabled || (value.reminderPartySizeFrom && value.reminderHoursBefore), "Reminder configuration is required when reminders are enabled")
+  .refine((value) => new Set(value.bookingWindows.map((item) => `${item.branchId}:${item.weekday}:${item.service}`)).size === value.bookingWindows.length, "Only one lunch and one dinner window are allowed per day")
+  .refine((value) => value.exceptions.every((item) => !item.windows || new Set(item.windows.map((window) => window.service)).size === item.windows.length), "Only one window per service is allowed");
 
 const publicFeaturesSchema = z.preprocess((value) => typeof value === "string" && value ? value.split(",") : value, preferredFeaturesSchema.optional().default([]));
 const availabilitySchema = z.object({ branch: z.string().min(1), date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/), partySize: z.coerce.number().int().min(1).max(100), preferredFeatures: publicFeaturesSchema });

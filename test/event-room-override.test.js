@@ -59,7 +59,7 @@ test("a partial event leaves a six-person table bookable and is considered by bo
 test("partial-event covers and occupied tables reduce the capacity available for new reservations", async () => {
   const service = availabilityService();
   assert.deepEqual(await service.listAvailableTables(service.prisma, { ...availabilityInput, partySize: 7 }), []);
-  service.prisma.reservation.findMany = async () => [{ serviceTime: "13:00", durationMinutes: 180, turnoverMinutes: 0, tables: [{ tableId: "two" }] }];
+  service.prisma.reservation.findMany = async () => [{ serviceDate: date, serviceTime: "13:00", durationMinutes: 180, turnoverMinutes: 0, tables: [{ tableId: "two" }] }];
   assert.deepEqual(await service.listAvailableTables(service.prisma, availabilityInput), []);
   assert.deepEqual((await service.listAvailableTables(service.prisma, { ...availabilityInput, partySize: 4 })).map((table) => table.id), ["six"]);
 });
