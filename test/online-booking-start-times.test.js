@@ -124,7 +124,7 @@ test("a single special service supports fixed, flexible and next-day public arri
   await saveChoice(true, []);
   const flexible = await service.availability("slug", query, "arrival-window");
   assert.deepEqual(flexible.slots.map(({ time }) => time), ["19:00", "19:15", "19:30", "19:45"]);
-  assert.ok(flexible.slots.every((slot) => slot.departureTime === "00:00"));
+  assert.ok(flexible.slots.every((slot) => slot.departureTime === "00:00" && slot.hasArrivalWindow));
   assert.ok((await service.calendar("slug", { ...query, month }, "arrival-window")).availableDates.includes(date));
   assert.deepEqual(await service.validateSlot("slug", { ...query, time: "19:45" }, "arrival-window"), { available: true });
   for (const time of ["19:40", "20:00", "00:00"]) {
@@ -143,9 +143,9 @@ test("a single special service supports fixed, flexible and next-day public arri
   await updateService({ endTime: "00:30", lastArrivalTime: "00:00" });
   const overnight = await service.availability("slug", query, "midnight-arrival");
   assert.deepEqual(overnight.slots.slice(-3), [
-    { time: "23:30", available: true, departureTime: "00:30" },
-    { time: "23:45", available: true, departureTime: "00:30" },
-    { time: "00:00", available: true, departureTime: "00:30", arrivesNextDay: true }
+    { time: "23:30", available: true, departureTime: "00:30", hasArrivalWindow: true },
+    { time: "23:45", available: true, departureTime: "00:30", hasArrivalWindow: true },
+    { time: "00:00", available: true, departureTime: "00:30", arrivesNextDay: true, hasArrivalWindow: true }
   ]);
   assert.equal((await reservations.resolveSpecialService(user.restaurantId, branch.id, serviceDate, "00:00")).arrivesNextDay, true);
   await assert.rejects(service.createPublicReservation("slug", { ...input, time: "00:15" }, "midnight-arrival"), { status: 409 });

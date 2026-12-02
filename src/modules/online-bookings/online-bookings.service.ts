@@ -79,6 +79,7 @@ function bookingSlots(schedules: Schedule[], fallbackDurationMinutes: number) {
       durationMinutes: specialServiceDurationAt(schedule, time) || fallbackDurationMinutes,
       turnoverMinutes: schedule.turnoverMinutes || 0,
       departureTime: schedule.specialServiceId ? schedule.endTime : undefined,
+      hasArrivalWindow: Boolean(schedule.lastArrivalTime),
       arrivesNextDay: Boolean(schedule.specialServiceId && time < schedule.startTime),
       cutoffTime: schedule.specialServiceId && time < schedule.startTime ? schedule.startTime : time
     })))
@@ -366,13 +367,18 @@ export class OnlineBookingsService {
     this.validateWindow(input.date, settings, ARGENTINA_TIMEZONE);
     const schedules = await this.schedulesFor(restaurant.id, branch.id, input.date, ARGENTINA_TIMEZONE);
     if (!schedules.length) return { date: input.date, partySize: input.partySize, slots: [] };
-    const slots: Array<{ time: string; available: boolean; departureTime?: string; arrivesNextDay?: boolean }> = [];
+    const slots: Array<{ time: string; available: boolean; departureTime?: string; arrivesNextDay?: boolean; hasArrivalWindow?: boolean }> = [];
     for (const slot of bookingSlots(schedules, branch.onlineBookingDurationMinutes)) {
-      const { time, durationMinutes, turnoverMinutes, departureTime, arrivesNextDay } = slot;
+      const { time, durationMinutes, turnoverMinutes, departureTime, arrivesNextDay, hasArrivalWindow } = slot;
       if (!publicBookingTimeAllowed(restaurant, input.date, time)) continue;
       if (!await this.slotMeetsAdvance(restaurant.id, input.date, slot, settings.minAdvanceMinutes)) continue;
       const available = await this.reservations.findAvailableRoomForRestaurant({ restaurantId: restaurant.id, branchId: branch.id, partySize: input.partySize, serviceDate: input.date, serviceTime: time, preferredFeatures: input.preferredFeatures, durationMinutes, turnoverMinutes });
-      if (available) slots.push({ time, available: true, ...(departureTime ? { departureTime } : {}), ...(arrivesNextDay ? { arrivesNextDay } : {}) });
+      if (available) slots.push({
+        time, available: true,
+        ...(departureTime ? { departureTime } : {}),
+        ...(arrivesNextDay ? { arrivesNextDay } : {}),
+        ...(hasArrivalWindow ? { hasArrivalWindow } : {})
+      });
     }
     return { date: input.date, partySize: input.partySize, slots };
   }
