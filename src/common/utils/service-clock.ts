@@ -8,6 +8,16 @@ export function timeToMinutes(value: string) {
   return hours * 60 + minutes;
 }
 
+export function bookingServiceForTime(time: string) {
+  return timeToMinutes(time) < 17 * 60 ? "lunch" : "dinner";
+}
+
+export function closedBookingService(exceptionType?: string) {
+  if (exceptionType === "closed_lunch") return "lunch";
+  if (exceptionType === "closed_dinner") return "dinner";
+  return undefined;
+}
+
 export function specialServiceEndMinutes(startTime: string, endTime: string) {
   const end = timeToMinutes(endTime);
   return end < timeToMinutes(startTime) ? end + MINUTES_PER_DAY : end;

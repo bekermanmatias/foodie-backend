@@ -8,6 +8,7 @@ import { ReservationsService } from "../reservations/reservations.service";
 import { verifyPassword } from "../../common/security/password";
 import { RealtimeService } from "../realtime/realtime.service";
 import { createRequestHash, normalizeReservationCode } from "../../common/utils/code";
+import { shiftServiceDate } from "../../common/utils/service-clock";
 import { AuditService } from "../audit/audit.service";
 import { hashOpaqueToken } from "../../common/security/token-hash";
 import type { PreferredFeature } from "../reservations/preferred-features";
@@ -19,11 +20,18 @@ type ResolvedIntegrationToken = {
   isGlobal: boolean;
 };
 
-const localDate = (timeZone: string) => {
-  const parts = new Intl.DateTimeFormat("en-CA", { timeZone, year: "numeric", month: "2-digit", day: "2-digit" }).formatToParts(new Date());
+const localDate = (timeZone: string, now = new Date()) => {
+  const parts = new Intl.DateTimeFormat("en-CA", { timeZone, year: "numeric", month: "2-digit", day: "2-digit" }).formatToParts(now);
   const value = (type: Intl.DateTimeFormatPartTypes) => parts.find((part) => part.type === type)?.value || "";
   return `${value("year")}-${value("month")}-${value("day")}`;
 };
+
+const earliestLocalServiceDate = (now: Date) => shiftServiceDate(new Date(now.toISOString().slice(0, 10)), -1);
+
+function currentBookingExceptions<T extends { serviceDate: Date }>(branch: { timezone: string; bookingExceptions: T[] }, now: Date) {
+  const today = new Date(localDate(branch.timezone, now));
+  return branch.bookingExceptions.filter((exception) => exception.serviceDate >= today);
+}
 
 const dateAfter = (date: string) => {
   const next = new Date(`${date}T00:00:00.000Z`);
@@ -73,7 +81,7 @@ export class IntegrationsService {
         branches: {
           include: {
               bookingWindows: { where: { isEnabled: true }, orderBy: [{ weekday: "asc" }, { service: "asc" }] },
-              bookingExceptions: { where: { serviceDate: { gte: new Date(now.toISOString().slice(0, 10)) } }, orderBy: { serviceDate: "asc" } }
+              bookingExceptions: { where: { serviceDate: { gte: earliestLocalServiceDate(now) } }, orderBy: { serviceDate: "asc" } }
           },
           orderBy: { createdAt: "asc" }
         }
@@ -87,7 +95,7 @@ export class IntegrationsService {
       restaurant: { name: restaurant.name, slug: restaurant.slug, description: restaurant.customization?.description || null, address: restaurant.customization?.address || null, mapsUrl: restaurant.customization?.mapsUrl || null, menuUrl: restaurant.customization?.menuUrl || null, whatsappPhone: booking?.whatsappPhone || null },
       specials: restaurant.specials.map((special) => ({ title: special.title, description: special.description, price: special.price ? Number(special.price) : null, imageUrl: special.imageUrl, externalUrl: special.externalUrl, startsAt: special.startsAt.toISOString().slice(0, 10), endsAt: special.endsAt.toISOString().slice(0, 10) })),
       reservationPolicy: { isEnabled: booking?.isEnabled || false, minAdvanceMinutes: booking?.minAdvanceMinutes || 60, maxAdvanceDays: booking?.maxAdvanceDays || 60, minPartySize: booking?.minPartySize || 1, maxPartySize: booking?.maxPartySize || 15 },
-      branches: restaurant.branches.map((branch) => ({ id: branch.id, name: branch.name, timezone: branch.timezone, durationMinutes: branch.onlineBookingDurationMinutes, bookingWindows: branch.bookingWindows.map((window) => ({ weekday: window.weekday, service: window.service, startTime: window.startTime, endTime: window.endTime, intervalMin: window.intervalMin })), exceptions: branch.bookingExceptions.map((exception) => ({ serviceDate: exception.serviceDate.toISOString().slice(0, 10), type: exception.type, windows: exception.windows })) }))
+      branches: restaurant.branches.map((branch) => ({ id: branch.id, name: branch.name, timezone: branch.timezone, durationMinutes: branch.onlineBookingDurationMinutes, bookingWindows: branch.bookingWindows.map((window) => ({ weekday: window.weekday, service: window.service, startTime: window.startTime, endTime: window.endTime, intervalMin: window.intervalMin })), exceptions: currentBookingExceptions(branch, now).map((exception) => ({ serviceDate: exception.serviceDate.toISOString().slice(0, 10), type: exception.type, windows: exception.windows })) }))
     };
   }
 
@@ -105,7 +113,7 @@ export class IntegrationsService {
         faqs: { where: { isActive: true }, orderBy: [{ position: "asc" }, { createdAt: "asc" }] },
         assistantUpdates: { where: { isActive: true }, orderBy: [{ position: "asc" }, { createdAt: "asc" }] },
         bookingCutoffs: true,
-        branches: { where: { isEnabled: true }, include: { bookingWindows: { where: { isEnabled: true }, orderBy: [{ weekday: "asc" }, { service: "asc" }] }, bookingExceptions: { where: { serviceDate: { gte: new Date(now.toISOString().slice(0, 10)) } }, orderBy: { serviceDate: "asc" } }, openingHours: { orderBy: [{ weekday: "asc" }, { startTime: "asc" }] }, rooms: { where: { isActive: true }, select: { id: true, name: true, description: true, isOutdoor: true, bookingPriority: true, zones: { select: { id: true, name: true }, orderBy: { name: "asc" } }, bookingBlocks: { where: { serviceDate: { gte: new Date(now.toISOString().slice(0, 10)) } }, select: { serviceDate: true, turn: true }, orderBy: { serviceDate: "asc" } }, bookingRules: { where: { OR: [{ endsAt: null }, { endsAt: { gte: new Date(now.toISOString().slice(0, 10)) } }] }, select: { weekdays: true, turns: true, startsAt: true, endsAt: true } } }, orderBy: [{ bookingPriority: "asc" }, { createdAt: "asc" }] } }, orderBy: { createdAt: "asc" } }
+        branches: { where: { isEnabled: true }, include: { bookingWindows: { where: { isEnabled: true }, orderBy: [{ weekday: "asc" }, { service: "asc" }] }, bookingExceptions: { where: { serviceDate: { gte: earliestLocalServiceDate(now) } }, orderBy: { serviceDate: "asc" } }, openingHours: { orderBy: [{ weekday: "asc" }, { startTime: "asc" }] }, rooms: { where: { isActive: true }, select: { id: true, name: true, description: true, isOutdoor: true, bookingPriority: true, zones: { select: { id: true, name: true }, orderBy: { name: "asc" } }, bookingBlocks: { where: { serviceDate: { gte: new Date(now.toISOString().slice(0, 10)) } }, select: { serviceDate: true, turn: true }, orderBy: { serviceDate: "asc" } }, bookingRules: { where: { OR: [{ endsAt: null }, { endsAt: { gte: new Date(now.toISOString().slice(0, 10)) } }] }, select: { weekdays: true, turns: true, startsAt: true, endsAt: true } } }, orderBy: [{ bookingPriority: "asc" }, { createdAt: "asc" }] } }, orderBy: { createdAt: "asc" } }
       }
     });
     const c = restaurant.customization; const b = restaurant.onlineBooking;
@@ -125,7 +133,7 @@ export class IntegrationsService {
       restaurant: { name: restaurant.name, slug: restaurant.slug, description: c?.description || null, cuisineType: c?.cuisineType || null, address: c?.address || null, city: c?.city || null, province: c?.province || null, country: c?.country || null, phone: c?.phone || null, whatsapp: c?.humanSupportWhatsapp || b?.whatsappPhone || null, email: c?.email || null, websiteUrl: c?.websiteUrl || null, instagramUrl: c?.instagramUrl || null, googleMapsUrl: c?.mapsUrl || null, menuUrl: c?.menuUrl || null },
       assistant: { enabled: c?.assistantEnabled ?? true, name: c?.assistantName || null, role: c?.assistantRole || "asistente virtual", locale: c?.assistantLocale || "es-AR", tone: c?.assistantTone || "calido_breve_profesional", firstGreeting: c?.assistantFirstGreeting || null, disclosure: c?.assistantDisclosure ?? true, humanSupport: { phone: c?.humanSupportPhone || c?.phone || null, whatsapp: c?.humanSupportWhatsapp || b?.whatsappPhone || null, email: c?.humanSupportEmail || c?.email || null } },
       reservationPolicy: { publicBookingEnabled: b?.isEnabled || false, minimumAdvanceMinutes: b?.minAdvanceMinutes || 60, maximumAdvance: { value: b?.maximumAdvanceValue || b?.maxAdvanceDays || 60, unit: b?.maximumAdvanceUnit || "days" }, onlinePartySize: { min: b?.minPartySize || 1, max: b?.maxPartySize || 15 }, largeParty: { partySizeFrom: b?.largePartyThreshold || null, action: b?.largePartyThreshold ? "whatsapp" : null }, agency: { partySizeFrom: b?.agencyPartyThreshold || null, action: b?.agencyPartyThreshold ? "ask_if_agency" : null }, reminder: { enabled: b?.remindersEnabled ?? false, partySizeFrom: b?.reminderPartySizeFrom || null, hoursBefore: b?.reminderHoursBefore || null, channel: "whatsapp" }, cutoffRules: restaurant.bookingCutoffs.map((rule) => ({ service: rule.service, weekdays: rule.weekdays, minimumAdvanceMinutes: rule.minimumAdvanceMinutes, sameDayOnly: rule.sameDayOnly, fallbackAction: rule.fallbackAction })) },
-      branches: restaurant.branches.map((branch) => ({ id: branch.id, name: branch.publicName || branch.name, enabled: branch.isEnabled, timezone: branch.timezone, publicBookingEnabled: branch.publicBookingEnabled, address: branch.address || c?.address || null, contact: { phone: branch.phone || c?.phone || null, whatsapp: branch.whatsappPhone || c?.humanSupportWhatsapp || b?.whatsappPhone || null }, durationMinutes: branch.onlineBookingDurationMinutes, openingHours: branch.openingHours.map((hour) => ({ weekday: hour.weekday, startTime: hour.startTime, endTime: hour.endTime, endsNextDay: hour.endsNextDay })), bookingWindows: branch.bookingWindows.map((window) => ({ weekday: window.weekday, service: window.service, startTime: window.startTime, endTime: window.endTime, intervalMinutes: window.intervalMin })), exceptions: branch.bookingExceptions.map((exception) => ({ date: exception.serviceDate.toISOString().slice(0, 10), type: exception.type, windows: exception.windows })), rooms: branch.rooms.map((room) => ({ id: room.id, name: room.name, description: room.description, isOutdoor: room.isOutdoor, bookingPriority: room.bookingPriority, zones: room.zones, bookingBlocks: room.bookingBlocks.map((block) => ({ date: block.serviceDate.toISOString().slice(0, 10), turn: block.turn })), bookingRules: room.bookingRules.map((rule) => ({ weekdays: rule.weekdays, turns: rule.turns, startsAt: rule.startsAt.toISOString().slice(0, 10), endsAt: rule.endsAt?.toISOString().slice(0, 10) || null })) })) })),
+      branches: restaurant.branches.map((branch) => ({ id: branch.id, name: branch.publicName || branch.name, enabled: branch.isEnabled, timezone: branch.timezone, publicBookingEnabled: branch.publicBookingEnabled, address: branch.address || c?.address || null, contact: { phone: branch.phone || c?.phone || null, whatsapp: branch.whatsappPhone || c?.humanSupportWhatsapp || b?.whatsappPhone || null }, durationMinutes: branch.onlineBookingDurationMinutes, openingHours: branch.openingHours.map((hour) => ({ weekday: hour.weekday, startTime: hour.startTime, endTime: hour.endTime, endsNextDay: hour.endsNextDay })), bookingWindows: branch.bookingWindows.map((window) => ({ weekday: window.weekday, service: window.service, startTime: window.startTime, endTime: window.endTime, intervalMinutes: window.intervalMin })), exceptions: currentBookingExceptions(branch, now).map((exception) => ({ date: exception.serviceDate.toISOString().slice(0, 10), type: exception.type, windows: exception.windows })), rooms: branch.rooms.map((room) => ({ id: room.id, name: room.name, description: room.description, isOutdoor: room.isOutdoor, bookingPriority: room.bookingPriority, zones: room.zones, bookingBlocks: room.bookingBlocks.map((block) => ({ date: block.serviceDate.toISOString().slice(0, 10), turn: block.turn })), bookingRules: room.bookingRules.map((rule) => ({ weekdays: rule.weekdays, turns: rule.turns, startsAt: rule.startsAt.toISOString().slice(0, 10), endsAt: rule.endsAt?.toISOString().slice(0, 10) || null })) })) })),
       specials: restaurant.specials.map((special) => ({ name: special.title, description: special.description, price: special.price ? Number(special.price) : null, validFrom: special.startsAt.toISOString().slice(0, 10), validUntil: special.endsAt.toISOString().slice(0, 10) })),
       faqs: restaurant.faqs.map((faq) => ({ topic: faq.topic, question: faq.question, answer: faq.answer })),
       assistantUpdates: assistantUpdates.map((update) => ({ title: update.title, category: update.category, content: update.content, validityType: update.validityType, startsAt: update.startsAt?.toISOString().slice(0, 10) || null, endsAt: update.endsAt?.toISOString().slice(0, 10) || null })),

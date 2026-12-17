@@ -4,6 +4,59 @@ const { OnlineBookingsController } = require("../dist/modules/online-bookings/on
 const { bookingStartTimes, OnlineBookingsService } = require("../dist/modules/online-bookings/online-bookings.service.js");
 const { ReservationsService } = require("../dist/modules/reservations/reservations.service.js");
 
+test("partial closures keep the other turn bookable, including next-day arrivals", async () => {
+  const date = new Date(Date.now() + 7 * 86400000).toISOString().slice(0, 10);
+  const serviceDate = new Date(date);
+  const settings = { isEnabled: true, minPartySize: 1, maxPartySize: 10, maxAdvanceDays: 30, minAdvanceMinutes: 0 };
+  const branch = { id: "branch", publicSlug: "branch", isEnabled: true, publicBookingEnabled: true, onlineBookingDurationMinutes: 180 };
+  const lunch = { isEnabled: true, service: "lunch", startTime: "12:00", endTime: "12:15" };
+  const dinner = { id: "dinner", startTime: "20:00", lastArrivalTime: "00:00", endTime: "01:00", turnoverMinutes: 0 };
+  let exception;
+  let specials = [dinner];
+  const exceptionForDate = ({ where }) => where.serviceDate.getTime() === serviceDate.getTime() ? exception : null;
+  const prisma = {
+    restaurant: { findUnique: async () => ({ id: "restaurant", isActive: true, onlineBooking: settings }) },
+    branch: { findFirst: async () => branch },
+    bookingException: {
+      findMany: async () => [],
+      findFirst: async (query) => exceptionForDate(query),
+      findUnique: async ({ where }) => exceptionForDate({ where: where.branchId_serviceDate })
+    },
+    bookingWindow: { findMany: async () => [lunch] },
+    specialService: { findMany: async () => specials },
+    bookingCutoffRule: { findFirst: async () => null }
+  };
+  const reservations = new ReservationsService(prisma, {}, {});
+  reservations.findAvailableRoomForRestaurant = async () => ({ roomId: "room" });
+  reservations.createReservationForRestaurant = async (restaurantId, input) => {
+    const special = await reservations.resolveSpecialService(restaurantId, branch.id, serviceDate, input.serviceTime);
+    await reservations.validateBookingException(restaurantId, branch.id, serviceDate, input.serviceTime, special?.startTime);
+    return { code: "TEST123", serviceTime: input.serviceTime };
+  };
+  const booking = new OnlineBookingsService(prisma, reservations, {});
+  const query = { branch: branch.publicSlug, date, partySize: 2, preferredFeatures: [] };
+  const input = { ...query, fullName: "Test Guest", phone: "1234567" };
+  const calendarQuery = { ...query, month: date.slice(0, 7) };
+
+  exception = { type: "closed_dinner", windows: [] };
+  const lunchSlots = await booking.availability("restaurant", query, "test");
+  assert.deepEqual(lunchSlots.slots.map(({ time }) => time), ["12:00", "12:15"]);
+  assert.ok((await booking.calendar("restaurant", calendarQuery, "test")).availableDates.includes(date));
+  await assert.rejects(booking.createPublicReservation("restaurant", { ...input, time: "00:00" }, "test"), { status: 409 });
+  await assert.rejects(reservations.validateBookingException("restaurant", branch.id, serviceDate, "00:00", dinner.startTime), { status: 409 });
+  await reservations.validateBookingException("restaurant", branch.id, serviceDate, "12:00");
+
+  exception = { type: "closed_lunch", windows: [] };
+  const dinnerSlots = await booking.availability("restaurant", query, "test");
+  assert.ok(dinnerSlots.slots.every(({ time }) => time >= "20:00" || time === "00:00"));
+  assert.ok(dinnerSlots.slots.some(({ time, arrivesNextDay }) => time === "00:00" && arrivesNextDay));
+  assert.equal((await booking.createPublicReservation("restaurant", { ...input, time: "00:00" }, "test")).time, "00:00");
+  await assert.rejects(reservations.validateBookingException("restaurant", branch.id, serviceDate, "12:00"), { status: 409 });
+
+  specials = [];
+  assert.ok(!(await booking.calendar("restaurant", calendarQuery, "test")).availableDates.includes(date));
+});
+
 test("weekly lunch and dinner offer slots every 15 minutes, including the configured end", () => {
   const lunch = bookingStartTimes({ isEnabled: true, startTime: "12:00", endTime: "14:30", intervalMin: 10 }, 180);
   const dinner = bookingStartTimes({ isEnabled: true, startTime: "20:00", endTime: "21:30", intervalMin: 10 }, 180);

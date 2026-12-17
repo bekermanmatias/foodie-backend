@@ -35,7 +35,7 @@ const configSchema = z.object({
   exceptions: z.array(z.object({
     branchId: z.string().min(1),
     serviceDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
-    type: z.enum(["closed", "custom_hours", "fully_booked", "booking_disabled", "whatsapp_only"]),
+    type: z.enum(["closed", "custom_hours", "fully_booked", "booking_disabled", "whatsapp_only", "closed_lunch", "closed_dinner"]),
     windows: z.array(z.object({ service: z.enum(["lunch", "dinner"]), startTime: clock, endTime: clock, intervalMin: z.number().int().min(5).max(180) })).max(2).optional(),
     publicSpecialServicesOnly: z.boolean().nullable().optional()
   })).max(365)

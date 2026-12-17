@@ -4,7 +4,7 @@ import { randomUUID } from "node:crypto";
 import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { RequestUser } from "../../common/auth/request-user";
-import { BOOKING_INTERVAL_MINUTES, isSpecialServiceArrival, isWithinSpecialService, MINUTES_PER_DAY, shiftServiceDate, specialServiceDurationAt, specialServiceEndMinutes, specialServiceTimeMinutes, timeToMinutes } from "../../common/utils/service-clock";
+import { BOOKING_INTERVAL_MINUTES, bookingServiceForTime, closedBookingService, isSpecialServiceArrival, isWithinSpecialService, MINUTES_PER_DAY, shiftServiceDate, specialServiceDurationAt, specialServiceEndMinutes, specialServiceTimeMinutes, timeToMinutes } from "../../common/utils/service-clock";
 import { AuditService } from "../audit/audit.service";
 import { PrismaService } from "../prisma/prisma.service";
 import type { PreferredFeature } from "../reservations/preferred-features";
@@ -12,6 +12,7 @@ import { ReservationsService } from "../reservations/reservations.service";
 import { mothersDayNotice, publicBookingTimeAllowed } from "./mothers-day";
 
 type Schedule = { isEnabled: boolean; startTime: string; endTime: string; lastArrivalTime?: string | null; intervalMin: number; service?: "lunch" | "dinner"; durationMinutes?: number; turnoverMinutes?: number; label?: string; specialServiceId?: string };
+type DateSchedule = { schedules: Schedule[]; closedService?: Schedule["service"] };
 type SpecialServiceInput = { id?: string; label: string; startTime: string; endTime: string; lastArrivalTime?: string | null };
 type BookingExceptionInput = {
   branchId: string;
@@ -70,9 +71,13 @@ export function bookingStartTimes(schedule: Schedule, fallbackDurationMinutes: n
   return times;
 }
 
-function bookingSlots(schedules: Schedule[], fallbackDurationMinutes: number) {
+function bookingSlots({ schedules, closedService }: DateSchedule, fallbackDurationMinutes: number) {
   const specialServices = schedules.filter((schedule) => schedule.specialServiceId);
-  return schedules.flatMap((schedule) => bookingStartTimes(schedule, fallbackDurationMinutes)
+  const openSchedules = closedService
+    ? schedules.filter((schedule) => (schedule.service ?? bookingServiceForTime(schedule.startTime)) !== closedService)
+    : schedules;
+  return openSchedules.flatMap((schedule) => bookingStartTimes(schedule, fallbackDurationMinutes)
+    .filter((time) => !closedService || schedule.specialServiceId || bookingServiceForTime(time) !== closedService)
     .filter((time) => schedule.specialServiceId || !specialServices.some((item) => isWithinSpecialService(item, time)))
     .map((time) => ({
       time,
@@ -188,13 +193,15 @@ export class OnlineBookingsService {
     if (!restaurant.onlineBooking?.isEnabled) throw new ConflictException("Online bookings are currently unavailable");
     return restaurant;
   }
-  private async schedulesFor(restaurantId: string, branchId: string, date: string, timezone: string): Promise<Schedule[]> {
+  private async schedulesFor(restaurantId: string, branchId: string, date: string, timezone: string): Promise<DateSchedule> {
     const specialServices = await this.prisma.specialService.findMany({ where: { restaurantId, branchId, serviceDate: serviceDate(date) }, orderBy: { position: "asc" } });
     const exception = await this.prisma.bookingException.findFirst({ where: { restaurantId, branchId, serviceDate: serviceDate(date) } });
-    if (exception && exception.type !== "custom_hours") return [];
-    const customWindows = Array.isArray(exception?.windows) ? exception.windows : [];
+    const closedService = closedBookingService(exception?.type);
+    const custom = exception?.type === "custom_hours" ? exception : null;
+    if (exception && !custom && !closedService) return { schedules: [] };
+    const customWindows = Array.isArray(custom?.windows) ? custom.windows : [];
     let regular: Schedule[];
-    if (exception && publicSpecialServicesOnly(exception)) {
+    if (custom && publicSpecialServicesOnly(custom)) {
       regular = [];
     } else if (customWindows.length) {
       regular = customWindows.filter((item): item is { startTime: string; endTime: string; intervalMin?: number; service?: "lunch" | "dinner" } => Boolean(item && typeof item === "object" && "startTime" in item && "endTime" in item)).map((item) => ({ isEnabled: true, startTime: item.startTime, endTime: item.endTime, intervalMin: item.intervalMin || 15, service: item.service }));
@@ -210,12 +217,13 @@ export class OnlineBookingsService {
         }
       }
     }
-    if (!specialServices.length) return regular;
-    const specialTurns = new Set(specialServices.map((item) => timeToMinutes(item.startTime) < 17 * 60 ? "lunch" : "dinner"));
-    return [
+    if (!specialServices.length) return { schedules: regular, closedService };
+    const specialTurns = new Set(specialServices.map((item) => bookingServiceForTime(item.startTime)));
+    const schedules = [
       ...specialServices.map((item) => ({ isEnabled: true, startTime: item.startTime, endTime: item.endTime, lastArrivalTime: item.lastArrivalTime, intervalMin: item.intervalMin, durationMinutes: item.durationMinutes, turnoverMinutes: item.turnoverMinutes, label: item.label, specialServiceId: item.id })),
-      ...regular.filter((item) => !specialTurns.has(item.service || (timeToMinutes(item.startTime) < 17 * 60 ? "lunch" : "dinner")))
+      ...regular.filter((item) => !specialTurns.has(item.service ?? bookingServiceForTime(item.startTime)))
     ].sort((a, b) => timeToMinutes(a.startTime) - timeToMinutes(b.startTime));
+    return { schedules, closedService };
   }
   private async resolveBranch(restaurantId: string, publicSlug: string) {
     const branch = await this.prisma.branch.findFirst({ where: { restaurantId, publicSlug } });
@@ -366,7 +374,6 @@ export class OnlineBookingsService {
     if (input.partySize < settings.minPartySize || input.partySize > settings.maxPartySize) throw new BadRequestException("Party size is outside the allowed range");
     this.validateWindow(input.date, settings, ARGENTINA_TIMEZONE);
     const schedules = await this.schedulesFor(restaurant.id, branch.id, input.date, ARGENTINA_TIMEZONE);
-    if (!schedules.length) return { date: input.date, partySize: input.partySize, slots: [] };
     const slots: Array<{ time: string; available: boolean; departureTime?: string; arrivesNextDay?: boolean; hasArrivalWindow?: boolean }> = [];
     for (const slot of bookingSlots(schedules, branch.onlineBookingDurationMinutes)) {
       const { time, durationMinutes, turnoverMinutes, departureTime, arrivesNextDay, hasArrivalWindow } = slot;
@@ -420,7 +427,7 @@ export class OnlineBookingsService {
 
   // A date is only offered when at least one slot can actually seat the party,
   // using the same single-table/combination resolution as the availability endpoint.
-  private async branchHasBookableSlot(input: { restaurant: { slug?: string; name?: string }; restaurantId: string; branchId: string; fallbackDurationMinutes: number; date: string; partySize: number; schedules: Schedule[]; settings: { minAdvanceMinutes: number } }) {
+  private async branchHasBookableSlot(input: { restaurant: { slug?: string; name?: string }; restaurantId: string; branchId: string; fallbackDurationMinutes: number; date: string; partySize: number; schedules: DateSchedule; settings: { minAdvanceMinutes: number } }) {
     for (const slot of bookingSlots(input.schedules, input.fallbackDurationMinutes)) {
       const { time, durationMinutes, turnoverMinutes } = slot;
       if (!publicBookingTimeAllowed(input.restaurant, input.date, time)) continue;

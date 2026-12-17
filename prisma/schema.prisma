@@ -76,6 +76,8 @@ enum BookingExceptionType {
   fully_booked
   booking_disabled
   whatsapp_only
+  closed_lunch
+  closed_dinner
 }
 
 enum DepositStatus {
